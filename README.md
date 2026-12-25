@@ -17,12 +17,13 @@
   - Free-tier pacing, plus automatic retries for rate limits, busy servers, dropped connections and unreadable replies.
   - Each provider has its own key. Plain `http://` works for servers on your own network only.
 - **Everyday Shortcuts**: Alarms, timers, web searches, directions, dialing, music and volume run in one step, without tapping through an app.
-- **Your Language**: Pick the language you speak in under **Safety → Voice Language**. *Stop*, *yes* and *no* also work in Hindi, Urdu, Bengali, Spanish and Arabic.
+- **Quiet Mic**: Turn off **Safety → Microphone Start Sound** to silence the beep when the mic opens.
+- **Your Languages, Mixed**: Pick every language you speak under **Safety → Voice Languages**. With two or more and a Gemini key, you can mix them in one sentence: AirDive records you and has Gemini write it down, which takes one extra AI request. *Stop*, *yes* and *no* also work in Hindi, Urdu, Bengali, Spanish and Arabic.
 - **Safety Guardrails & Privacy**:
   - **Sensitive Action Confirmation**: Pauses before tapping buttons matching payment, purchase, transfer, UPI, delete, or uninstall actions, and before typing into password fields. Answer by voice or with **Allow / Skip**. No answer within 90 seconds counts as no. This is keyword matching, so keep an eye on tasks that involve money.
   - Text on the screen is treated as content, never as instructions to AirDive.
   - **Android Keystore AES-256-GCM** encryption for your API key at rest.
-  - Direct device-to-provider calls — no middleman servers. While a task runs, screenshots go to the AI provider you chose. [On Gemini's free tier, Google may use them to improve its products](https://ai.google.dev/gemini-api/docs/pricing), so avoid private screens or use a paid key.
+  - Direct device-to-provider calls — no middleman servers. While a task runs, screenshots go to the AI provider you chose. With several voice languages, so do your voice recordings. [On Gemini's free tier, Google may use them to improve its products](https://ai.google.dev/gemini-api/docs/pricing), so avoid private screens or use a paid key.
 
 ---
 

@@ -19,6 +19,9 @@ interface ScreenDevice {
         setOverlayVisible: ((Boolean) -> Unit)?
     ): Result<ScreenSnapshot>
 
+    /** Returns once the screen has stopped changing, after at least [minMs] and at most [maxMs]. */
+    suspend fun awaitSettled(minMs: Long, maxMs: Long)
+
     /** True when [node] is still at the same place with the same label. */
     suspend fun isStillOnScreen(node: UiNodeSnapshot): Boolean
 

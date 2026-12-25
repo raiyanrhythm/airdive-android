@@ -60,6 +60,10 @@ class LlmClientTest {
         val body = request.body.readUtf8()
         assertTrue(body.contains("\"maxOutputTokens\":8192"))
         assertTrue(body.contains("\"thinkingLevel\":\"low\""))
+
+        server.enqueue(reply(done))
+        step(gemini.copy(modelName = "gemini-3.5-flash-lite"))
+        assertTrue(server.takeRequest().body.readUtf8().contains("\"thinkingLevel\":\"minimal\""))
     }
 
     @Test
@@ -137,5 +141,34 @@ class LlmClientTest {
         server.takeRequest()
         withTimeout(2000) { call.cancelAndJoin() }
         assertTrue(call.isCancelled)
+    }
+
+    private fun transcribe(vararg tags: String) =
+        runBlocking { client.transcribe(gemini, byteArrayOf(1, 2), tags.toList()) }
+
+    @Test
+    fun sendsMixedSpeechToTheSpeechModel() {
+        server.enqueue(reply("Settings খুলে battery দেখাও"))
+        assertEquals("Settings খুলে battery দেখাও", transcribe("bn-BD", "en-US").getOrThrow())
+        val request = server.takeRequest()
+        assertTrue(request.path!!.contains("gemini-3.5-transcribe"))
+        assertTrue(request.body.readUtf8().contains("\"languageCodes\":[\"bn-BD\",\"en-US\"]"))
+    }
+
+    @Test
+    fun fallsBackToTheUsersModelAndRemembersIt() {
+        server.enqueue(error(404, "model not found"))
+        repeat(2) { server.enqueue(reply("""{"text":"YouTube চালাও"}""")) }
+        repeat(2) { assertEquals("YouTube চালাও", transcribe("bn-BD", "en-US").getOrThrow()) }
+        assertEquals(3, server.requestCount)
+        server.takeRequest()
+        assertTrue(server.takeRequest().path!!.contains("gemini-3.8-flash"))
+    }
+
+    @Test
+    fun usesTheUsersModelForUrdu() {
+        server.enqueue(reply("""{"text":""}"""))
+        assertEquals("", transcribe("ur-PK", "en-US").getOrThrow())
+        assertTrue(server.takeRequest().path!!.contains("gemini-3.8-flash"))
     }
 }

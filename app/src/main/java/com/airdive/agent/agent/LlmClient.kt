@@ -4,6 +4,7 @@ import com.airdive.agent.model.AgentSettings
 import com.airdive.agent.model.AgentTurnResponse
 import com.airdive.agent.model.EndpointPolicy
 import com.airdive.agent.model.ProviderType
+import com.airdive.agent.voice.VoiceLanguages
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -29,6 +30,8 @@ import okhttp3.Response
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.Base64
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -58,6 +61,9 @@ class LlmClient(
     }
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    @Volatile
+    private var speechModelUnavailable = false
 
     /** Optional request fields a model has rejected, so they are not sent to it again. */
     private val rejectedOptions = ConcurrentHashMap<String, Set<String>>()
@@ -126,11 +132,106 @@ class LlmClient(
         }.distinct().sortedDescending()
     }
 
+    /**
+     * Writes down a WAV recording in which the speaker may mix [languages], even mid-sentence.
+     * Tries Google's speech model first, then the user's own model if that one is unavailable.
+     */
+    suspend fun transcribe(settings: AgentSettings, wav: ByteArray, languages: List<String>): Result<String> = catching {
+        val audio = Base64.getEncoder().encodeToString(wav)
+        if (!speechModelUnavailable && languages.none { Locale.forLanguageTag(it).language in NOT_IN_SPEECH_MODEL }) {
+            try {
+                return@catching transcribeWithSpeechModel(settings, audio, languages)
+            } catch (e: ApiException) {
+                // No access or no such model will not change by itself. Limits and outages will.
+                if (e.code in setOf(400, 403, 404)) speechModelUnavailable = true
+            }
+        }
+        try {
+            transcribeWithChatModel(settings, audio, languages)
+        } catch (e: ApiException) {
+            val waitMs = e.retryAfterMs?.takeIf { it <= MAX_SPEECH_WAIT_MS } ?: throw e
+            pause(waitMs)
+            transcribeWithChatModel(settings, audio, languages)
+        }
+    }
+
+    private suspend fun transcribeWithSpeechModel(settings: AgentSettings, audio: String, languages: List<String>): String {
+        val root = generate(settings, SPEECH_MODEL, buildJsonObject {
+            put("contents", userTurn(audioPart(audio)))
+            put("generationConfig", buildJsonObject {
+                put("audioTranscriptionConfig", buildJsonObject {
+                    put("languageCodes", buildJsonArray { languages.forEach { add(JsonPrimitive(it)) } })
+                })
+            })
+        })
+        return visibleText(root)
+    }
+
+    private suspend fun transcribeWithChatModel(settings: AgentSettings, audio: String, languages: List<String>): String {
+        val prompt = "Write down exactly what is said in this recording. The speaker mixes these languages, " +
+            "sometimes within one sentence: ${VoiceLanguages.englishNames(languages)}. Do not translate, answer or " +
+            "correct anything. Write each word in the usual script of its own language. " +
+            "Reply with JSON: {\"text\":\"...\"}. Use an empty text if nobody speaks."
+        val text = droppingRejectedOptions(settings) { rejected ->
+            visibleText(generate(settings, settings.activeModel, buildJsonObject {
+                put("contents", userTurn(buildJsonObject { put("text", prompt) }, audioPart(audio)))
+                put("generationConfig", buildJsonObject {
+                    put("responseMimeType", "application/json")
+                    thinkingConfig(settings, rejected)?.let { put("thinkingConfig", it) }
+                })
+            }))
+        }
+        val reply = ActionResponseParser.extractJsonObject(text)
+            ?: throw ApiException(200, "Could not understand the recording. Please say it again.")
+        return json.parseToJsonElement(reply).jsonObject["text"].asText().orEmpty()
+    }
+
+    private fun audioPart(audio: String) = buildJsonObject {
+        put("inline_data", buildJsonObject {
+            put("mime_type", "audio/wav")
+            put("data", audio)
+        })
+    }
+
+    private fun userTurn(vararg parts: JsonObject) = buildJsonArray {
+        add(buildJsonObject {
+            put("role", "user")
+            put("parts", JsonArray(parts.toList()))
+        })
+    }
+
+    private suspend fun generate(settings: AgentSettings, model: String, payload: JsonObject): JsonObject = execute(
+        Request.Builder()
+            .url("$geminiBaseUrl/models/$model:generateContent")
+            .header(GEMINI_KEY_HEADER, settings.activeApiKey)
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
+    )
+
+    /** The answer itself, without the model's reasoning. */
+    private fun visibleText(root: JsonObject): String {
+        val candidate = (root["candidates"] as? JsonArray)?.firstOrNull() as? JsonObject
+        val parts = (candidate?.get("content") as? JsonObject)?.get("parts") as? JsonArray
+        return parts.orEmpty()
+            .mapNotNull { it as? JsonObject }
+            .filterNot { (it["thought"] as? JsonPrimitive)?.booleanOrNull == true }
+            .mapNotNull { it["text"].asText() }
+            .joinToString("")
+    }
+
     private fun configurationProblem(settings: AgentSettings): String? = when {
         settings.provider == ProviderType.OPENAI_COMPATIBLE &&
             EndpointPolicy.problemWith(settings.openAiBaseUrl) != null -> EndpointPolicy.problemWith(settings.openAiBaseUrl)
         !settings.hasUsableCredentials -> "Add your AI key in AirDive's AI & Key tab first."
         else -> null
+    }
+
+    /** The least thinking a model offers that still picks the right button. Null leaves it to the model. */
+    private fun thinkingConfig(settings: AgentSettings, rejected: Set<String>): JsonObject? {
+        val model = settings.activeModel
+        if (OPTION_THINKING in rejected || model.startsWith("gemini-2")) return null
+        // Flash-Lite is built for "minimal", its own default. Bigger models do not all accept it.
+        return buildJsonObject { put("thinkingLevel", if (model.startsWith("gemini-3.5-flash-lite")) "minimal" else "low") }
     }
 
     /** Sends one request, dropping optional fields that this particular model does not accept. */
@@ -140,14 +241,23 @@ class LlmClient(
         userPrompt: String,
         image: String
     ): String {
+        return droppingRejectedOptions(settings) { rejected ->
+            when (settings.provider) {
+                ProviderType.GEMINI -> callGemini(settings, systemPrompt, userPrompt, image, rejected)
+                ProviderType.OPENAI_COMPATIBLE -> callOpenAi(settings, systemPrompt, userPrompt, image, rejected)
+            }
+        }
+    }
+
+    private suspend fun droppingRejectedOptions(
+        settings: AgentSettings,
+        call: suspend (rejected: Set<String>) -> String
+    ): String {
         val key = "${settings.provider}|${settings.openAiBaseUrl}|${settings.activeModel}"
         while (true) {
             val rejected = rejectedOptions[key].orEmpty()
             try {
-                return when (settings.provider) {
-                    ProviderType.GEMINI -> callGemini(settings, systemPrompt, userPrompt, image, rejected)
-                    ProviderType.OPENAI_COMPATIBLE -> callOpenAi(settings, systemPrompt, userPrompt, image, rejected)
-                }
+                return call(rejected)
             } catch (e: ApiException) {
                 val option = OPTIONAL_FIELDS.entries.firstOrNull { (name, hints) ->
                     e.code == 400 && name !in rejected && hints.any { e.detail.contains(it, ignoreCase = true) }
@@ -188,25 +298,12 @@ class LlmClient(
                 // This limit includes the model's hidden thinking. Too low a value cuts the JSON off.
                 put("maxOutputTokens", MAX_OUTPUT_TOKENS)
                 put("responseMimeType", "application/json")
-                if (OPTION_THINKING !in rejected && !settings.activeModel.startsWith("gemini-2")) {
-                    put("thinkingConfig", buildJsonObject { put("thinkingLevel", "low") })
-                }
+                thinkingConfig(settings, rejected)?.let { put("thinkingConfig", it) }
             })
         }
-        val root = execute(
-            Request.Builder()
-                .url("$geminiBaseUrl/models/${settings.activeModel}:generateContent")
-                .header(GEMINI_KEY_HEADER, settings.activeApiKey)
-                .post(payload.toString().toRequestBody(jsonMediaType))
-                .build()
-        )
+        val root = generate(settings, settings.activeModel, payload)
         val candidate = (root["candidates"] as? JsonArray)?.firstOrNull() as? JsonObject
-        val parts = (candidate?.get("content") as? JsonObject)?.get("parts") as? JsonArray
-        val text = parts.orEmpty()
-            .mapNotNull { it as? JsonObject }
-            .filterNot { (it["thought"] as? JsonPrimitive)?.booleanOrNull == true }
-            .mapNotNull { it["text"].asText() }
-            .joinToString("")
+        val text = visibleText(root)
         if (text.isNotBlank()) return text
 
         val reason = candidate?.get("finishReason").asText()
@@ -379,6 +476,12 @@ class LlmClient(
         const val MAX_UNREADABLE_REPLIES = 1
         const val MAX_OUTPUT_TOKENS = 8192
         const val GEMINI_KEY_HEADER = "x-goog-api-key"
+
+        const val SPEECH_MODEL = "gemini-3.5-transcribe"
+        const val MAX_SPEECH_WAIT_MS = 5000L
+
+        /** Languages AirDive offers that are missing from the speech model's published list. */
+        val NOT_IN_SPEECH_MODEL = setOf("ur")
 
         const val OPTION_THINKING = "thinking"
         const val OPTION_TEMPERATURE = "temperature"

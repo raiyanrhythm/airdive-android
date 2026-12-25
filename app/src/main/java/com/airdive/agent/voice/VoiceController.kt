@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -13,6 +14,12 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
 
@@ -22,7 +29,8 @@ import java.util.UUID
  */
 class VoiceController(
     context: Context,
-    private val listener: VoiceEngine.Listener
+    private val listener: VoiceEngine.Listener,
+    private val recorder: SpeechRecorder = MicSpeechRecorder()
 ) : VoiceEngine {
 
     private val context = context.applicationContext
@@ -34,7 +42,14 @@ class VoiceController(
     private var speechWaitingForTts: Pair<String, (() -> Unit)?>? = null
     private var utterance: Pair<String, (() -> Unit)?>? = null
 
-    private var languageTag = ""
+    private var languages: List<String> = emptyList()
+    private var transcriber: Transcriber? = null
+    private var micSound = true
+    private val micSoundMuter = MicSoundMuter(this.context)
+    private val restoreSound = Runnable { micSoundMuter.restore() }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var recording: Job? = null
 
     private enum class TtsState { STARTING, READY, UNAVAILABLE }
 
@@ -54,6 +69,7 @@ class VoiceController(
     }
 
     init {
+        micSoundMuter.restore()
         mainHandler.post {
             tts = TextToSpeech(this.context) { status ->
                 mainHandler.post { onTtsStarted(status == TextToSpeech.SUCCESS) }
@@ -61,8 +77,12 @@ class VoiceController(
         }
     }
 
-    override fun setLanguage(tag: String) {
-        mainHandler.post { languageTag = tag }
+    override fun configure(languages: List<String>, transcriber: Transcriber?, micSound: Boolean) {
+        mainHandler.post {
+            this.languages = languages
+            this.transcriber = transcriber
+            this.micSound = micSound
+        }
     }
 
     override fun startListening() {
@@ -71,6 +91,11 @@ class VoiceController(
             if (isListening) return@post
             if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 listener.onError("Allow the microphone in AirDive's setup checklist")
+                return@post
+            }
+            val mixedSpeech = transcriber
+            if (languages.size > 1 && mixedSpeech != null) {
+                recordAndTranscribe(mixedSpeech)
                 return@post
             }
             if (!SpeechRecognizer.isRecognitionAvailable(context)) {
@@ -84,19 +109,59 @@ class VoiceController(
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
                 putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
-                if (languageTag.isNotBlank()) {
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
+                languages.firstOrNull()?.let { main ->
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, main)
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, main)
+                }
+                if (languages.size > 1 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    // Without an AI transcriber, let the phone's recognizer switch languages if it can.
+                    putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH, RecognizerIntent.LANGUAGE_SWITCH_BALANCED)
+                    putStringArrayListExtra(
+                        RecognizerIntent.EXTRA_LANGUAGE_SWITCH_ALLOWED_LANGUAGES, ArrayList(languages)
+                    )
                 }
             }
             isListening = true
             finishing = false
             listener.onListeningChanged(true)
+            mainHandler.removeCallbacks(restoreSound)
+            if (!micSound) micSoundMuter.mute()
             runCatching { ensureRecognizer().startListening(intent) }.onFailure {
                 dropRecognizer()
                 endListening()
                 listener.onError("Could not start the microphone")
             }
+        }
+    }
+
+    /** Phone recognizers expect one language. For mixed speech, record it and let the AI write it down. */
+    private fun recordAndTranscribe(transcriber: Transcriber) {
+        isListening = true
+        finishing = false
+        listener.onListeningChanged(true)
+        recording = scope.launch {
+            val wav = try {
+                recorder.record()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                endListening()
+                listener.onError("Another app is using the microphone")
+                return@launch
+            }
+            if (wav == null) {
+                endListening()
+                listener.onNothingHeard()
+                return@launch
+            }
+            finishing = true
+            listener.onPartialText("…")
+            val result = transcriber.transcribe(wav, languages)
+            endListening()
+            result.fold(
+                onSuccess = { text -> if (text.isBlank()) listener.onNothingHeard() else listener.onFinalText(text.trim()) },
+                onFailure = { listener.onError(it.message ?: "Could not understand the recording") }
+            )
         }
     }
 
@@ -109,6 +174,10 @@ class VoiceController(
                 return@post
             }
             finishing = true
+            if (recording?.isActive == true) {
+                recorder.finish()
+                return@post
+            }
             runCatching { speechRecognizer?.stopListening() }
             mainHandler.postDelayed(finishTimeout, FINISH_TIMEOUT_MS)
         }
@@ -120,12 +189,16 @@ class VoiceController(
 
     private fun cancelInternal() {
         if (!isListening) return
+        recording?.cancel()
+        recording = null
         runCatching { speechRecognizer?.cancel() }
         endListening()
     }
 
     private fun endListening() {
         mainHandler.removeCallbacks(finishTimeout)
+        // The recognizer also beeps when it closes, slightly after reporting back.
+        mainHandler.postDelayed(restoreSound, CLOSING_BEEP_MS)
         isListening = false
         finishing = false
         listener.onPartialText("")
@@ -168,7 +241,8 @@ class VoiceController(
 
     private fun speakNow(text: String, onDone: (() -> Unit)?) {
         val engine = tts ?: return
-        val locale = VoiceLanguages.speechLocale(text, VoiceLanguages.localeFor(languageTag))
+        micSoundMuter.restore() // or the start of the reply would be silent
+        val locale = VoiceLanguages.speechLocale(text, languages)
         if (engine.setLanguage(locale) < TextToSpeech.LANG_AVAILABLE) {
             engine.setLanguage(Locale.getDefault())
         }
@@ -254,5 +328,6 @@ class VoiceController(
 
     private companion object {
         const val FINISH_TIMEOUT_MS = 6000L
+        const val CLOSING_BEEP_MS = 500L
     }
 }

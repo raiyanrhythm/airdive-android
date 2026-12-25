@@ -4,8 +4,12 @@ package com.airdive.agent.voice
 interface VoiceEngine {
     val isListening: Boolean
 
-    /** BCP-47 tag, or blank for the phone's language. */
-    fun setLanguage(tag: String)
+    /**
+     * [languages] are BCP-47 tags, the main one first. Empty means the phone's language.
+     * [transcriber] is used when there are several, so they can be mixed within one sentence.
+     * [micSound] is whether the phone may beep when the mic opens and closes.
+     */
+    fun configure(languages: List<String>, transcriber: Transcriber?, micSound: Boolean)
     fun startListening()
 
     /** Stops recording but still delivers what was said so far. */
@@ -25,4 +29,9 @@ interface VoiceEngine {
         fun onNothingHeard()
         fun onError(message: String)
     }
+}
+
+/** Turns a WAV recording into text. Blank when nothing was said. */
+fun interface Transcriber {
+    suspend fun transcribe(wav: ByteArray, languages: List<String>): Result<String>
 }

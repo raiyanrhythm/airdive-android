@@ -12,6 +12,7 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Bundle
 import android.view.Display
+import android.os.SystemClock
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -43,6 +44,9 @@ class AirDiveAccessibilityService : AccessibilityService(), ScreenDevice {
     @Volatile
     private var currentPackageName: String = ""
 
+    @Volatile
+    private var lastScreenChangeMs = 0L
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -53,6 +57,7 @@ class AirDiveAccessibilityService : AccessibilityService(), ScreenDevice {
         val pkg = event?.packageName?.toString()
         if (!pkg.isNullOrBlank() && pkg != packageName) {
             currentPackageName = pkg
+            lastScreenChangeMs = SystemClock.uptimeMillis()
         }
     }
 
@@ -180,6 +185,16 @@ class AirDiveAccessibilityService : AccessibilityService(), ScreenDevice {
                 if (allowTextOnly && nodes.isNotEmpty()) Result.success(textOnly) else Result.failure(err)
             }
         )
+    }
+
+    override suspend fun awaitSettled(minMs: Long, maxMs: Long) {
+        val start = SystemClock.uptimeMillis()
+        delay(minMs)
+        while (true) {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastScreenChangeMs >= QUIET_MS || now - start >= maxMs) return
+            delay(QUIET_POLL_MS)
+        }
     }
 
     override suspend fun isStillOnScreen(node: UiNodeSnapshot): Boolean {
@@ -406,6 +421,8 @@ class AirDiveAccessibilityService : AccessibilityService(), ScreenDevice {
 
     companion object {
         private const val SCREENSHOT_TIMEOUT_MS = 4000L
+        private const val QUIET_MS = 250L
+        private const val QUIET_POLL_MS = 50L
         private const val WINDOW_POLLS = 8
         private const val WINDOW_POLL_MS = 200L
         private const val FIELD_POLLS = 9

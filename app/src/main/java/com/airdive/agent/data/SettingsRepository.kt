@@ -35,6 +35,7 @@ class SettingsRepository(private val context: Context) {
         val USE_SET_OF_MARK = booleanPreferencesKey("use_set_of_mark")
         val CUSTOM_INSTRUCTIONS = stringPreferencesKey("custom_instructions")
         val MAX_STEPS = intPreferencesKey("max_steps")
+        val MIC_SOUND = booleanPreferencesKey("mic_sound")
         val VOICE_LANGUAGE = stringPreferencesKey("voice_language")
     }
 
@@ -85,7 +86,8 @@ class SettingsRepository(private val context: Context) {
             useSetOfMark = prefs[Keys.USE_SET_OF_MARK] ?: defaults.useSetOfMark,
             customInstructions = prefs[Keys.CUSTOM_INSTRUCTIONS].orEmpty(),
             maxStepsPerTurn = (prefs[Keys.MAX_STEPS] ?: defaults.maxStepsPerTurn).coerceIn(3, 40),
-            voiceLanguageTag = prefs[Keys.VOICE_LANGUAGE].orEmpty()
+            voiceLanguages = prefs[Keys.VOICE_LANGUAGE].orEmpty().split(',').filter { it.isNotBlank() },
+            micSound = prefs[Keys.MIC_SOUND] ?: defaults.micSound
         )
     }
 
@@ -109,6 +111,7 @@ class SettingsRepository(private val context: Context) {
         prefs[Keys.USE_SET_OF_MARK] = updated.useSetOfMark
         prefs[Keys.CUSTOM_INSTRUCTIONS] = updated.customInstructions
         prefs[Keys.MAX_STEPS] = updated.maxStepsPerTurn.coerceIn(3, 40)
-        prefs[Keys.VOICE_LANGUAGE] = updated.voiceLanguageTag
+        prefs[Keys.MIC_SOUND] = updated.micSound
+        prefs[Keys.VOICE_LANGUAGE] = updated.voiceLanguages.joinToString(",")
     }
 }

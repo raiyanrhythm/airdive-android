@@ -24,17 +24,28 @@ object VoiceLanguages {
         Option("te-IN", "తెలుగు")
     )
 
-    fun localeFor(tag: String): Locale =
-        if (tag.isBlank()) Locale.getDefault() else Locale.forLanguageTag(tag)
+    fun toggle(selected: List<String>, tag: String): List<String> = when {
+        tag.isEmpty() -> emptyList()
+        tag in selected -> selected - tag
+        else -> selected + tag
+    }
+
+    fun englishNames(tags: List<String>): String =
+        tags.joinToString(", ") { Locale.forLanguageTag(it).getDisplayName(Locale.ENGLISH) }
 
     /**
-     * Picks the voice for a reply. An English voice cannot read Bengali or Hindi script,
-     * so the reply's own script wins over the chosen language when the two do not match.
+     * Picks the voice for a reply. An English voice cannot read Bengali or Hindi script, so the
+     * reply's own script decides, and the chosen languages settle which accent or variant to use.
      */
-    fun speechLocale(text: String, preferred: Locale): Locale {
-        val candidates = text.firstNotNullOfOrNull { c -> scriptLanguages[Character.UnicodeScript.of(c.code)] }
-            ?: return preferred
-        return if (preferred.language in candidates) preferred else Locale.forLanguageTag(candidates.first())
+    fun speechLocale(text: String, languages: List<String>, phone: Locale = Locale.getDefault()): Locale {
+        val chosen = languages.map(Locale::forLanguageTag).ifEmpty { listOf(phone) }
+        val byScript = text.firstNotNullOfOrNull { c -> scriptLanguages[Character.UnicodeScript.of(c.code)] }
+        if (byScript != null) {
+            return chosen.firstOrNull { it.language in byScript } ?: Locale.forLanguageTag(byScript.first())
+        }
+        // Latin letters: prefer a chosen language that is written in them.
+        val nonLatin = scriptLanguages.values.flatten()
+        return chosen.firstOrNull { it.language !in nonLatin } ?: chosen.first()
     }
 
     private val scriptLanguages = mapOf(

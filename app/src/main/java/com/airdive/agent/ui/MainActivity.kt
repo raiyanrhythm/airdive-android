@@ -968,7 +968,7 @@ private fun ControlsTab(
                             Column {
                                 Text(preset.label, color = Color.White, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                                 Text(
-                                    "Min API interval: ${preset.minApiIntervalMs / 1000.0}s · Image max ${preset.maxImageDimension}px",
+                                    "Up to ${preset.maxCallsPerMinute} AI requests a minute · Image max ${preset.maxImageDimension}px",
                                     color = AirDiveColors.TextSecondary,
                                     fontSize = 11.5.sp
                                 )
@@ -980,17 +980,22 @@ private fun ControlsTab(
         }
 
         item {
-            SectionCard(title = "Voice Language") {
+            SectionCard(title = "Voice Languages") {
                 Text(
-                    "The language you speak to AirDive in, and the voice it answers with.",
+                    "Pick every language you speak, your main one first. With two or more you can mix them in one sentence. " +
+                        if (settings.provider == ProviderType.GEMINI) {
+                            "Your recording then goes to Google with your Gemini key, which takes a moment longer and uses some of your quota."
+                        } else {
+                            "This works best with Gemini as the provider. Otherwise it depends on your phone (Android 14 or newer)."
+                        },
                     color = AirDiveColors.TextSecondary,
                     fontSize = 11.5.sp
                 )
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(VoiceLanguages.options) { option ->
                         FilterChip(
-                            selected = settings.voiceLanguageTag == option.tag,
-                            onClick = { onSaveSettings { it.copy(voiceLanguageTag = option.tag) } },
+                            selected = if (option.tag.isEmpty()) settings.voiceLanguages.isEmpty() else option.tag in settings.voiceLanguages,
+                            onClick = { onSaveSettings { it.copy(voiceLanguages = VoiceLanguages.toggle(it.voiceLanguages, option.tag)) } },
                             label = { Text(option.label, color = AirDiveColors.TextPrimary, fontSize = 12.5.sp) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = AirDiveColors.Primary.copy(alpha = 0.3f)
@@ -1014,6 +1019,12 @@ private fun ControlsTab(
                     subtitle = "Turn off for silent Skydive-style on-screen text notes only",
                     checked = settings.speakReplies,
                     onCheckedChange = { v -> onSaveSettings { it.copy(speakReplies = v) } }
+                )
+                ToggleRow(
+                    title = "Microphone Start Sound",
+                    subtitle = "Turn off to silence the beep when the mic opens. Your media is muted while you speak",
+                    checked = settings.micSound,
+                    onCheckedChange = { v -> onSaveSettings { it.copy(micSound = v) } }
                 )
                 ToggleRow(
                     title = "Continuous Hands-Free Listen",

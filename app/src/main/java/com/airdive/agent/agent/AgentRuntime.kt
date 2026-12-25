@@ -14,8 +14,10 @@ import com.airdive.agent.model.AgentUiState
 import com.airdive.agent.model.MessageRole
 import com.airdive.agent.model.OverlayAnnotation
 import com.airdive.agent.model.PendingConfirmation
+import com.airdive.agent.model.ProviderType
 import com.airdive.agent.model.ScreenSnapshot
 import com.airdive.agent.model.SessionMessage
+import com.airdive.agent.voice.Transcriber
 import com.airdive.agent.voice.VoiceController
 import com.airdive.agent.voice.VoiceEngine
 import kotlinx.coroutines.CancellationException
@@ -67,7 +69,7 @@ class AgentRuntime(
 
     private val steeringQueue = ArrayDeque<String>()
     private val sessionHistory = mutableListOf<AgentPromptBuilder.StepHistoryEntry>()
-    private var lastApiCallTimestampMs: Long = 0L
+    private val recentCallTimesMs = ArrayDeque<Long>()
 
     /** Set when AirDive stopped to wait for the user, so a short answer still means something. */
     private var openQuestion: OpenQuestion? = null
@@ -121,7 +123,12 @@ class AgentRuntime(
         scope.launch {
             settingsRepository.settingsFlow.collect { settings ->
                 latestSettings = settings
-                voice.setLanguage(settings.voiceLanguageTag)
+                val canTranscribe = settings.provider == ProviderType.GEMINI && settings.hasUsableCredentials
+                voice.configure(
+                    settings.voiceLanguages,
+                    if (canTranscribe) Transcriber { wav, tags -> llmClient.transcribe(settings, wav, tags) } else null,
+                    settings.micSound
+                )
                 _uiState.update {
                     it.copy(
                         mode = settings.mode,
@@ -365,6 +372,9 @@ class AgentRuntime(
 
             val batch = executeActions(turn.actions, snapshot)
             actedLastStep = batch.operatedPhone
+            // "Alarm set" is written before the alarm is. If it then failed, neither say it nor stop.
+            val doneTooSoon = turn.status == "done" && !batch.completed
+            val spokenReply = if (doneTooSoon) "" else turn.spokenReply
 
             sessionHistory.add(
                 AgentPromptBuilder.StepHistoryEntry(
@@ -372,13 +382,13 @@ class AgentRuntime(
                     userInstruction = said,
                     actionSummary = batch.descriptions.joinToString(", ").ifEmpty { turn.status },
                     resultSummary = batch.results.joinToString("; ").ifEmpty { "ok" },
-                    agentSaid = turn.spokenReply.ifBlank { null }
+                    agentSaid = spokenReply.ifBlank { null }
                 )
             )
             said = null
             if (sessionHistory.size > MAX_HISTORY) sessionHistory.removeAt(0)
 
-            val message = turn.spokenReply.ifBlank { turn.overlayNote }.ifBlank { turn.thought }
+            val message = spokenReply.ifBlank { turn.overlayNote }.ifBlank { turn.thought }
             if (message.isNotBlank()) {
                 appendMessage(
                     role = MessageRole.AGENT,
@@ -387,7 +397,7 @@ class AgentRuntime(
                 )
             }
 
-            if (steeringQueue.isEmpty()) {
+            if (steeringQueue.isEmpty() && !doneTooSoon) {
                 when (turn.status) {
                     "done" -> return finish(turn.spokenReply)
                     "ask_user" -> {
@@ -398,10 +408,13 @@ class AgentRuntime(
             }
 
             // Do not talk over someone who is talking to us.
-            if (turn.spokenReply.isNotBlank() && !voice.isListening) speakIfEnabled(turn.spokenReply)
+            if (spokenReply.isNotBlank() && !voice.isListening) speakIfEnabled(spokenReply)
 
-            // Wait briefly for Android UI transitions before next screenshot
-            delay(latestSettings.speedPreset.stepDelayMs)
+            // Look again as soon as the screen stops moving. A new app can sit still while it loads.
+            if (batch.operatedPhone) {
+                val maxMs = latestSettings.speedPreset.stepDelayMs
+                device()?.awaitSettled(minMs = if (batch.openedScreen) maxMs / 2 else MIN_SETTLE_MS, maxMs = maxMs)
+            }
         }
 
         pauseFor(goal, "I've used all $maxSteps steps for this. Should I keep going?")
@@ -431,31 +444,39 @@ class AgentRuntime(
         }
     }
 
+    /** Free tiers count requests per minute, so short tasks run at full speed and only long ones wait. */
     private suspend fun waitForRateLimit() {
-        val minInterval = latestSettings.speedPreset.minApiIntervalMs
-        val waitMs = lastApiCallTimestampMs + minInterval - SystemClock.elapsedRealtime()
-        if (lastApiCallTimestampMs > 0L && waitMs > 0L) {
-            if (waitMs > 1500L) {
-                _uiState.update { it.copy(statusLine = "Pacing for the free tier (${(waitMs + 999) / 1000}s)…") }
-            }
-            delay(waitMs.coerceAtMost(minInterval))
+        val limit = latestSettings.speedPreset.maxCallsPerMinute
+        while (recentCallTimesMs.size >= limit) {
+            val waitMs = recentCallTimesMs[recentCallTimesMs.size - limit] + MINUTE_MS - SystemClock.elapsedRealtime()
+            if (waitMs <= 0L) break
+            _uiState.update { it.copy(statusLine = "Pacing for the free tier (${(waitMs + 999) / 1000}s)…") }
+            delay(waitMs)
         }
-        lastApiCallTimestampMs = SystemClock.elapsedRealtime()
+        recentCallTimesMs.addLast(SystemClock.elapsedRealtime())
+        while (recentCallTimesMs.size > MAX_TRACKED_CALLS) recentCallTimesMs.removeFirst()
     }
 
     private class BatchResult(
         val descriptions: List<String>,
         val results: List<String>,
-        val operatedPhone: Boolean
+        val operatedPhone: Boolean,
+        /** The last action opened another app or screen. */
+        val openedScreen: Boolean,
+        /** Every action ran and none failed. */
+        val completed: Boolean
     )
 
     private suspend fun executeActions(actions: List<AgentAction>, snapshot: ScreenSnapshot): BatchResult {
         val descriptions = mutableListOf<String>()
         val results = mutableListOf<String>()
         var operatedPhone = false
+        var openedScreen = false
+        var failed = false
         if (actions.isNotEmpty()) _uiState.update { it.copy(phase = AgentPhase.ACTING) }
 
-        for (action in actions.take(MAX_ACTIONS_PER_STEP)) {
+        for ((index, action) in actions.take(MAX_ACTIONS_PER_STEP).withIndex()) {
+            if (index > 0) delay(BETWEEN_ACTIONS_MS)
             if (steeringQueue.isNotEmpty()) {
                 results.add("Interrupted by new user steering")
                 break
@@ -476,13 +497,20 @@ class AgentRuntime(
             val summary = describeAction(action, snapshot)
             descriptions.add(summary)
             _uiState.update { it.copy(statusLine = summary) }
-            results.add(executeSingleAction(phone, action, snapshot))
+            try {
+                results.add(executeSingleAction(phone, action, snapshot))
+            } catch (e: ActionFailed) {
+                failed = true
+                results.add(e.message.orEmpty())
+            }
 
             if (type !in VISUAL_ACTIONS && type !in BACKGROUND_ACTIONS && latestSettings.mode == AgentMode.FULL_CONTROL) operatedPhone = true
-            if (type in SCREEN_CHANGING_ACTIONS) break
-            delay(240L)
+            if (type in SCREEN_CHANGING_ACTIONS) {
+                openedScreen = true
+                break
+            }
         }
-        return BatchResult(descriptions, results, operatedPhone)
+        return BatchResult(descriptions, results, operatedPhone, openedScreen, !failed && descriptions.size == actions.size)
     }
 
     private suspend fun isTargetFresh(phone: ScreenDevice, action: AgentAction, snapshot: ScreenSnapshot): Boolean {
@@ -518,6 +546,10 @@ class AgentRuntime(
         }
     }
 
+    /** The message tells the AI what went wrong. */
+    private class ActionFailed(message: String) : Exception(message)
+
+    /** Returns what happened, or throws [ActionFailed]. */
     private suspend fun executeSingleAction(
         phone: ScreenDevice,
         action: AgentAction,
@@ -600,12 +632,12 @@ class AgentRuntime(
             if (riskReason != null) {
                 val approved = awaitUserConfirmation(action, describeAction(action, snapshot), riskReason)
                 if (!approved) {
-                    return "The user did not allow this action. Do not try it again unless they ask"
+                    throw ActionFailed("The user did not allow this action. Do not try it again unless they ask")
                 }
                 // The user may have taken a while, and the approval was for what was on screen then.
                 val target = snapshot.targetOf(action)
                 if (target != null && !phone.isStillOnScreen(target)) {
-                    return "Approved, but the screen changed meanwhile, so nothing was tapped"
+                    throw ActionFailed("Approved, but the screen changed meanwhile, so nothing was tapped")
                 }
             }
         }
@@ -613,7 +645,7 @@ class AgentRuntime(
         val point = ActionResponseParser.resolvePointPx(action, snapshot)
         return when (type) {
             "tap", "tap_element", "double_tap", "long_press" -> {
-                if (point == null) return "Tap failed: unknown target"
+                if (point == null) throw ActionFailed("Tap failed: unknown target")
                 val (x, y) = point
                 showTapRipple(x, y)
                 val ok = touching(point) {
@@ -623,7 +655,7 @@ class AgentRuntime(
                         else -> phone.performTap(x, y)
                     }
                 }
-                if (ok) "ok" else "The touch was cancelled by Android"
+                if (ok) "ok" else throw ActionFailed("The touch was cancelled by Android")
             }
             "type_text" -> {
                 val text = action.text.orEmpty()
@@ -635,9 +667,10 @@ class AgentRuntime(
                 }
                 when (result) {
                     TypeResult.TYPED -> "Typed"
-                    TypeResult.TYPED_NOT_SUBMITTED -> "Typed, but could not press enter. Tap the search or send button"
-                    TypeResult.NO_FIELD -> "No text field took focus"
-                    TypeResult.REJECTED -> "The text field refused the text"
+                    TypeResult.TYPED_NOT_SUBMITTED ->
+                        throw ActionFailed("Typed, but could not press enter. Tap the search or send button")
+                    TypeResult.NO_FIELD -> throw ActionFailed("No text field took focus")
+                    TypeResult.REJECTED -> throw ActionFailed("The text field refused the text")
                 }
             }
             "scroll" -> {
@@ -650,7 +683,7 @@ class AgentRuntime(
                     arrayOf(w * 0.5f to h * 0.27f, w * 0.5f to h * 0.75f)
                 }
                 val ok = touching(*path) { phone.performDirectionalScroll(dir) }
-                if (ok) "Scrolled $dir" else "Scroll failed"
+                if (ok) "Scrolled $dir" else throw ActionFailed("Scroll failed")
             }
             "swipe" -> {
                 val x1 = ActionResponseParser.normalizedToPx(action.x ?: 500, snapshot.width)
@@ -660,23 +693,23 @@ class AgentRuntime(
                 val ok = touching(x1 to y1, x2 to y2) {
                     phone.performSwipe(x1, y1, x2, y2, (action.durationMs ?: 350).toLong())
                 }
-                if (ok) "Swiped" else "Swipe failed"
+                if (ok) "Swiped" else throw ActionFailed("Swipe failed")
             }
             "open_app" -> {
                 val name = action.appName.orEmpty().ifBlank { action.text.orEmpty() }
                 phone.launchApp(name).fold(
                     onSuccess = { it },
-                    onFailure = { it.message ?: "Failed to open $name" }
+                    onFailure = { throw ActionFailed(it.message ?: "Failed to open $name") }
                 )
             }
             "back", "home", "recents", "notifications", "open_notifications", "quick_settings", "open_quick_settings" -> {
                 val ok = phone.performSystemAction(type)
-                if (ok) "System action: $type" else "System action $type failed"
+                if (ok) "System action: $type" else throw ActionFailed("System action $type failed")
             }
             else -> phone.runShortcut(action)?.fold(
                 onSuccess = { it },
-                onFailure = { it.message ?: "$type failed" }
-            ) ?: "Unknown action type: $type"
+                onFailure = { throw ActionFailed(it.message ?: "$type failed") }
+            ) ?: throw ActionFailed("Unknown action type: $type")
         }
     }
 
@@ -827,6 +860,10 @@ class AgentRuntime(
         const val CONFIRMATION_TIMEOUT_MS = 90_000L
         const val NOTE_VISIBLE_MS = 12_000L
         const val HUD_HIDE_MS = 60L
+        const val BETWEEN_ACTIONS_MS = 240L
+        const val MIN_SETTLE_MS = 350L
+        const val MINUTE_MS = 60_000L
+        const val MAX_TRACKED_CALLS = 120
 
         val VISUAL_ACTIONS = setOf("highlight", "point", "note", "clear_annotations", "wait")
 

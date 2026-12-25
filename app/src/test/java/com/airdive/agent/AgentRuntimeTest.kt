@@ -15,6 +15,7 @@ import com.airdive.agent.model.AgentSettings
 import com.airdive.agent.model.ScreenSnapshot
 import com.airdive.agent.model.SpeedPreset
 import com.airdive.agent.model.UiNodeSnapshot
+import com.airdive.agent.voice.Transcriber
 import com.airdive.agent.voice.VoiceEngine
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
@@ -123,6 +124,42 @@ class AgentRuntimeTest {
         waitUntil("confirmation") { phase == AgentPhase.WAITING_CONFIRMATION }
         waitUntil("timeout") { phase == AgentPhase.IDLE }
         assertTrue(phone.log.isEmpty())
+    }
+
+    private val alarmAndDone =
+        """{"status":"done","spoken_reply":"Alarm set","actions":[{"type":"set_alarm","hour":6,"minute":30}]}"""
+
+    @Test
+    fun aShortcutFinishesWithASingleRequest() {
+        replies.add(alarmAndDone)
+        runtime.submitUserInstruction("wake me at 6:30")
+        waitUntil("reply") { "Alarm set" in voice.spoken }
+        waitForIdle()
+        assertEquals(1, prompts.size)
+    }
+
+    @Test
+    fun aFailedShortcutIsNeverReportedAsDone() {
+        phone.shortcutsWork = false
+        replies.add(alarmAndDone)
+        runtime.submitUserInstruction("wake me at 6:30")
+        waitUntil("second reply") { "All done" in voice.spoken }
+        assertFalse("Alarm set" in voice.spoken)
+        assertTrue(prompts.last().contains("No clock app"))
+    }
+
+    @Test
+    fun aShortTaskIsNotPacedButALongOneIs() {
+        runBlocking { runtime.settingsRepository.update { it.copy(speedPreset = SpeedPreset.FREE_TIER_SAFE) } }
+        phone.onTouch = { phone.show(node(1, "Page ${phone.log.size}")) }
+        repeat(5) { replies.add(tap(1)) }
+        val start = android.os.SystemClock.elapsedRealtime()
+        runtime.submitUserInstruction("tap five times")
+        waitUntil("five taps") { phone.log.size == 5 }
+        val fiveSteps = android.os.SystemClock.elapsedRealtime() - start
+        assertTrue("took $fiveSteps ms", fiveSteps < 20_000)
+        waitUntil("the sixth request") { "All done" in voice.spoken }
+        assertTrue(android.os.SystemClock.elapsedRealtime() - start >= 60_000)
     }
 
     @Test
@@ -237,7 +274,7 @@ private class FakeVoice : VoiceEngine {
         listener.onListeningChanged(listening)
     }
 
-    override fun setLanguage(tag: String) = Unit
+    override fun configure(languages: List<String>, transcriber: Transcriber?, micSound: Boolean) = Unit
     override fun startListening() = set(true)
     override fun finishListening() = set(false)
     override fun cancelListening() = set(false)
@@ -251,6 +288,7 @@ private class FakeVoice : VoiceEngine {
 private class FakePhone : ScreenDevice {
     val log = CopyOnWriteArrayList<String>()
     var locked = false
+    var shortcutsWork = true
     var captureMs = 0L
     var onTouch: () -> Unit = {}
     private var nodes: List<UiNodeSnapshot> = listOf(node(1, "Home"))
@@ -270,6 +308,8 @@ private class FakePhone : ScreenDevice {
     } finally {
         setOverlayVisible?.invoke(true)
     }
+
+    override suspend fun awaitSettled(minMs: Long, maxMs: Long) = kotlinx.coroutines.delay(minMs)
 
     override suspend fun isStillOnScreen(node: UiNodeSnapshot) =
         nodes.any { it.top == node.top && it.displayLabel() == node.displayLabel() }
@@ -292,5 +332,8 @@ private class FakePhone : ScreenDevice {
 
     override fun performSystemAction(action: String) = touch(action)
     override fun launchApp(name: String) = Result.success("Opened $name").also { touch("open $name") }
-    override fun runShortcut(action: AgentAction) = Result.success("ok").also { touch("shortcut ${action.type}") }
+    override fun runShortcut(action: AgentAction): Result<String> {
+        touch("shortcut ${action.type}")
+        return if (shortcutsWork) Result.success("ok") else Result.failure(IllegalStateException("No clock app"))
+    }
 }

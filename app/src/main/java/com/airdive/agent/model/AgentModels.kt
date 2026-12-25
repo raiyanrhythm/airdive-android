@@ -27,29 +27,30 @@ enum class AgentMode(val label: String, val shortLabel: String) {
 
 enum class SpeedPreset(
     val label: String,
+    /** Longest wait for the screen to settle after an action. */
     val stepDelayMs: Long,
-    val minApiIntervalMs: Long,
+    val maxCallsPerMinute: Int,
     val jpegQuality: Int,
     val maxImageDimension: Int
 ) {
     TURBO(
         label = "Turbo (Paid / High RPM)",
         stepDelayMs = 600L,
-        minApiIntervalMs = 500L,
+        maxCallsPerMinute = 120,
         jpegQuality = 72,
         maxImageDimension = 1080
     ),
     BALANCED(
         label = "Balanced (Flash-Lite Free)",
         stepDelayMs = 1200L,
-        minApiIntervalMs = 2800L,
+        maxCallsPerMinute = 20,
         jpegQuality = 68,
         maxImageDimension = 960
     ),
     FREE_TIER_SAFE(
         label = "Free-Tier Safe (5 RPM)",
         stepDelayMs = 1500L,
-        minApiIntervalMs = 8000L,
+        maxCallsPerMinute = 5,
         jpegQuality = 65,
         maxImageDimension = 860
     )
@@ -120,8 +121,10 @@ data class AgentSettings(
     val useSetOfMark: Boolean = true,
     val customInstructions: String = "",
     val maxStepsPerTurn: Int = 20,
-    /** BCP-47 tag for speech recognition and TTS, or blank for the phone's own language. */
-    val voiceLanguageTag: String = ""
+    /** BCP-47 tags the user speaks, the main one first. Empty means the phone's own language. */
+    val voiceLanguages: List<String> = emptyList(),
+    /** Whether the phone may beep when the mic opens and closes. */
+    val micSound: Boolean = true
 ) {
     val activeApiKey: String
         get() = when (provider) {

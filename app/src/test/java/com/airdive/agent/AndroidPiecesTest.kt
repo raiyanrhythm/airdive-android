@@ -1,5 +1,8 @@
 package com.airdive.agent
 
+import org.junit.Assert.assertFalse
+import com.airdive.agent.voice.MicSoundMuter
+import android.media.AudioManager
 import android.app.Application
 import android.content.Intent
 import android.provider.AlarmClock
@@ -68,5 +71,21 @@ class AndroidPiecesTest {
             AgentAction(type = "set_alarm", hour = 25),
             AgentAction(type = "set_timer", seconds = 0)
         ).forEach { assertTrue(it.toString(), PhoneShortcuts.run(context, it)!!.isFailure) }
+    }
+
+    @Test
+    fun mutesTheMicBeepWithoutTouchingTheUsersOwnMute() {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val audio = context.getSystemService(AudioManager::class.java)
+        val muter = MicSoundMuter(context)
+        muter.mute()
+        assertTrue(audio.isStreamMute(AudioManager.STREAM_MUSIC))
+        MicSoundMuter(context).restore() // as after a crash
+        assertFalse(audio.isStreamMute(AudioManager.STREAM_MUSIC))
+
+        audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
+        muter.mute()
+        muter.restore()
+        assertTrue(audio.isStreamMute(AudioManager.STREAM_MUSIC))
     }
 }
