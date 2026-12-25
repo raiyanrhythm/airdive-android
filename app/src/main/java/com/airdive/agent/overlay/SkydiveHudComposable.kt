@@ -49,6 +49,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,6 +58,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -92,6 +95,8 @@ fun SkydiveHudContent(
     callbacks: HudCallbacks
 ) {
     var draftText by remember { mutableStateOf("") }
+    val textFocus = remember { FocusRequester() }
+    var openKeyboard by remember { mutableStateOf(false) }
 
     val isBusy = state.phase == AgentPhase.THINKING || state.phase == AgentPhase.ACTING
     val isListening = state.phase == AgentPhase.LISTENING
@@ -221,11 +226,12 @@ fun SkydiveHudContent(
                 )
             }
 
-            Spacer(Modifier.width(5.dp))
+            Spacer(Modifier.width(10.dp))
 
             // Switch to typing button (Skydive voice <-> text in one session)
             IconButton(
                 onClick = {
+                    openKeyboard = !expanded
                     callbacks.onExpandedChange(!expanded)
                 },
                 modifier = Modifier
@@ -243,7 +249,7 @@ fun SkydiveHudContent(
 
             // Stop button while active, or Clear Marks when annotations are visible
             if (isBusy || state.phase == AgentPhase.WAITING_CONFIRMATION) {
-                Spacer(Modifier.width(5.dp))
+                Spacer(Modifier.width(10.dp))
                 IconButton(
                     onClick = { callbacks.onStopAgent() },
                     modifier = Modifier
@@ -259,7 +265,7 @@ fun SkydiveHudContent(
                     )
                 }
             } else if (state.annotations.isNotEmpty()) {
-                Spacer(Modifier.width(5.dp))
+                Spacer(Modifier.width(10.dp))
                 IconButton(
                     onClick = { callbacks.onClearAnnotations() },
                     modifier = Modifier
@@ -446,6 +452,13 @@ fun SkydiveHudContent(
 
                 Spacer(Modifier.height(8.dp))
 
+                LaunchedEffect(openKeyboard) {
+                    if (openKeyboard) {
+                        openKeyboard = false
+                        textFocus.requestFocus()
+                    }
+                }
+
                 // Text / mid-task steering input bar
                 Row(
                     modifier = Modifier
@@ -480,7 +493,9 @@ fun SkydiveHudContent(
                                     }
                                 }
                             ),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(textFocus)
                         )
                     }
                     Spacer(Modifier.width(6.dp))

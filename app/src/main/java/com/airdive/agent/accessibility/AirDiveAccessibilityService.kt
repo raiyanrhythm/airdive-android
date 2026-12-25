@@ -90,21 +90,40 @@ class AirDiveAccessibilityService : AccessibilityService(), ScreenDevice {
 
     /**
      * Root of the window the user is working in. rootInActiveWindow is AirDive's own HUD while its
-     * text box has focus, so look through all windows and skip AirDive's overlays and the keyboard.
+     * text box has focus, so look through all windows and skip AirDive's own, the keyboard and the
+     * navigation bar. Null when there is none, e.g. while an app is still opening.
      */
     private fun findTargetRoot(): AccessibilityNodeInfo? {
-        val activeRoot = rootInActiveWindow
-        if (activeRoot != null && activeRoot.packageName != packageName) return activeRoot
+        rootInActiveWindow?.takeIf { it.packageName != packageName }?.let { return it }
 
-        val candidates = windows.filter {
-            it.type == AccessibilityWindowInfo.TYPE_APPLICATION || it.type == AccessibilityWindowInfo.TYPE_SYSTEM
-        }.sortedWith(
-            compareByDescending<AccessibilityWindowInfo> { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-                .thenByDescending { it.layer }
-        )
-        return candidates.firstNotNullOfOrNull { window ->
-            window.root?.takeIf { it.packageName != packageName }
+        val screenHeight = getScreenMetrics().second
+        val bounds = Rect()
+        return windows
+            .filter { window ->
+                window.getBoundsInScreen(bounds)
+                when (window.type) {
+                    AccessibilityWindowInfo.TYPE_APPLICATION -> true
+                    // The notification shade is worth reading. Status and navigation bars are not.
+                    AccessibilityWindowInfo.TYPE_SYSTEM -> bounds.height() > screenHeight / 2
+                    else -> false
+                }
+            }
+            .sortedByDescending { it.layer }
+            .firstNotNullOfOrNull { window -> window.root?.takeIf { it.packageName != packageName } }
+    }
+
+    private fun isOwnAppInFront(): Boolean = windows.any {
+        it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.root?.packageName == packageName
+    }
+
+    /** Gives an app that is just opening a moment to show its first window. */
+    private suspend fun awaitTargetRoot(): AccessibilityNodeInfo? {
+        repeat(WINDOW_POLLS) {
+            findTargetRoot()?.let { root -> return root }
+            if (isOwnAppInFront()) return null
+            delay(WINDOW_POLL_MS)
         }
+        return findTargetRoot()
     }
 
     /**
@@ -118,8 +137,9 @@ class AirDiveAccessibilityService : AccessibilityService(), ScreenDevice {
         setOverlayVisible: ((Boolean) -> Unit)?
     ): Result<ScreenSnapshot> {
         val (width, height) = getScreenMetrics()
-        val root = findTargetRoot()
-        val activePkg = root?.packageName?.toString() ?: currentPackageName
+        val root = awaitTargetRoot()
+        val activePkg = root?.packageName?.toString()
+            ?: if (isOwnAppInFront()) "$packageName (AirDive's own settings screen)" else currentPackageName
         val nodes = ScreenTreeExtractor.extract(root, width, height)
 
         val bitmapResult = try {
@@ -386,6 +406,8 @@ class AirDiveAccessibilityService : AccessibilityService(), ScreenDevice {
 
     companion object {
         private const val SCREENSHOT_TIMEOUT_MS = 4000L
+        private const val WINDOW_POLLS = 8
+        private const val WINDOW_POLL_MS = 200L
         private const val FIELD_POLLS = 9
         private const val FIELD_POLL_MS = 220L
 
