@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">AirDive</string>
+    <string name="accessibility_service_label">AirDive Voice Agent</string>
+    <string name="accessibility_service_description">Allows AirDive to view your screen, highlight UI elements, and tap, type, or scroll on your behalf when you give voice or text instructions.</string>
+    <string name="overlay_notification_channel_name">AirDive Active Overlay</string>
+    <string name="overlay_notification_title">AirDive Agent Active</string>
+    <string name="overlay_notification_text">Floating voice &amp; screen assistant is ready. Tap to open controls.</string>
+</resources>
