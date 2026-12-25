@@ -38,6 +38,7 @@ import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.airdive.agent.AirDiveApp
 import com.airdive.agent.R
+import com.airdive.agent.accessibility.AirDiveAccessibilityService
 import com.airdive.agent.agent.OverlayController
 import com.airdive.agent.model.AgentPhase
 import com.airdive.agent.ui.MainActivity
@@ -66,6 +67,7 @@ class SkydiveOverlayService : LifecycleService(), SavedStateRegistryOwner, ViewM
     private val hudExpanded = mutableStateOf(false)
     private var hudX = 0f
     private var hudY = 0f
+    private var overlayType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
     private var hudParams: WindowManager.LayoutParams? = null
 
     override fun onCreate() {
@@ -80,8 +82,8 @@ class SkydiveOverlayService : LifecycleService(), SavedStateRegistryOwner, ViewM
             stopSelf()
             return
         }
-        attachAnnotationLayer()
-        attachHudLayer()
+        hudX = 16 * resources.displayMetrics.density
+        hudY = 76 * resources.displayMetrics.density
 
         val runtime = AirDiveApp.instance.runtime
         runtime.attachOverlay(object : OverlayController {
@@ -99,6 +101,9 @@ class SkydiveOverlayService : LifecycleService(), SavedStateRegistryOwner, ViewM
         })
         runtime.setOverlayRunning(true)
 
+        lifecycleScope.launch {
+            AirDiveAccessibilityService.isConnected.collect { attachWindows() }
+        }
         lifecycleScope.launch {
             runtime.uiState.collectLatest { state ->
                 annotationView?.updateAnnotations(state.annotations)
@@ -213,12 +218,51 @@ class SkydiveOverlayService : LifecycleService(), SavedStateRegistryOwner, ViewM
         startForeground(NOTIFICATION_ID, notification, base)
     }
 
+    /**
+     * Shows both layers, through the accessibility service whenever it is on. Settings, banking and
+     * other protected apps hide ordinary overlays, and with them the Stop and Allow / Skip buttons.
+     * Runs again when accessibility is switched on or off, because the windows belong to it.
+     */
+    private fun attachWindows() {
+        detachWindows()
+        val accessibility = AirDiveAccessibilityService.instance
+        if (accessibility != null) {
+            windowManager = accessibility.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            overlayType = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            val attached = runCatching {
+                attachAnnotationLayer()
+                attachHudLayer()
+            }.isSuccess
+            if (attached) return showCurrentState()
+            detachWindows()
+        }
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        overlayType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        attachAnnotationLayer()
+        attachHudLayer()
+        showCurrentState()
+    }
+
+    private fun showCurrentState() {
+        val state = AirDiveApp.instance.runtime.uiState.value
+        annotationView?.updateAnnotations(state.annotations)
+        keepScreenOn(state.phase in BUSY_PHASES)
+    }
+
+    private fun detachWindows() {
+        hudView?.let { runCatching { windowManager.removeViewImmediate(it) } }
+        annotationView?.let { runCatching { windowManager.removeViewImmediate(it) } }
+        hudView = null
+        annotationView = null
+        hudExpanded.value = false
+    }
+
     private fun attachAnnotationLayer() {
         val view = AnnotationCanvasView(this)
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            overlayType,
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -239,19 +283,15 @@ class SkydiveOverlayService : LifecycleService(), SavedStateRegistryOwner, ViewM
 
     private fun attachHudLayer() {
         val runtime = AirDiveApp.instance.runtime
-        val density = resources.displayMetrics.density
-
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            overlayType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            hudX = 16 * density
-            hudY = 76 * density
             x = hudX.roundToInt()
             y = hudY.roundToInt()
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
@@ -335,10 +375,7 @@ class SkydiveOverlayService : LifecycleService(), SavedStateRegistryOwner, ViewM
         runtime.attachOverlay(null)
         runtime.setOverlayRunning(false)
 
-        hudView?.let { runCatching { windowManager.removeView(it) } }
-        annotationView?.let { runCatching { windowManager.removeView(it) } }
-        hudView = null
-        annotationView = null
+        detachWindows()
         store.clear()
         super.onDestroy()
     }
