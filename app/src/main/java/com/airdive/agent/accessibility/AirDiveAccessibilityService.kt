@@ -2,28 +2,33 @@ package com.airdive.agent.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.KeyguardManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
-import android.os.Build
 import android.os.Bundle
-import android.util.DisplayMetrics
 import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import com.airdive.agent.model.AgentAction
 import com.airdive.agent.model.AgentSettings
 import com.airdive.agent.model.ScreenSnapshot
+import com.airdive.agent.model.UiNodeSnapshot
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 
@@ -31,7 +36,7 @@ import kotlin.coroutines.resume
  * Core AccessibilityService powering AirDive's real-time vision (API 30+ takeScreenshot),
  * UI tree extraction, and gesture/text automation across all Android apps.
  */
-class AirDiveAccessibilityService : AccessibilityService() {
+class AirDiveAccessibilityService : AccessibilityService(), ScreenDevice {
 
     private val screenshotExecutor = Executors.newSingleThreadExecutor()
 
@@ -57,24 +62,48 @@ class AirDiveAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
-        if (instance === this) {
-            instance = null
-        }
-        _isConnected.value = false
+        disconnect()
         screenshotExecutor.shutdownNow()
     }
 
-    fun getScreenMetrics(): Pair<Int, Int> {
+    override fun onUnbind(intent: Intent?): Boolean {
+        disconnect()
+        return super.onUnbind(intent)
+    }
+
+    private fun disconnect() {
+        if (instance === this) {
+            instance = null
+            _isConnected.value = false
+        }
+    }
+
+    /** Full display size. Gestures and node bounds use display coordinates, even in split screen. */
+    private fun getScreenMetrics(): Pair<Int, Int> {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = wm.currentWindowMetrics.bounds
-            bounds.width() to bounds.height()
-        } else {
-            @Suppress("DEPRECATION")
-            val dm = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay.getRealMetrics(dm)
-            dm.widthPixels to dm.heightPixels
+        val bounds = wm.maximumWindowMetrics.bounds
+        return bounds.width() to bounds.height()
+    }
+
+    override fun isLocked(): Boolean =
+        (getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked
+
+    /**
+     * Root of the window the user is working in. rootInActiveWindow is AirDive's own HUD while its
+     * text box has focus, so look through all windows and skip AirDive's overlays and the keyboard.
+     */
+    private fun findTargetRoot(): AccessibilityNodeInfo? {
+        val activeRoot = rootInActiveWindow
+        if (activeRoot != null && activeRoot.packageName != packageName) return activeRoot
+
+        val candidates = windows.filter {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION || it.type == AccessibilityWindowInfo.TYPE_SYSTEM
+        }.sortedWith(
+            compareByDescending<AccessibilityWindowInfo> { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .thenByDescending { it.layer }
+        )
+        return candidates.firstNotNullOfOrNull { window ->
+            window.root?.takeIf { it.packageName != packageName }
         }
     }
 
@@ -83,55 +112,67 @@ class AirDiveAccessibilityService : AccessibilityService() {
      * the live Accessibility UI tree. Optionally hides AirDive's overlay briefly so the AI
      * sees an unobstructed screen.
      */
-    suspend fun captureScreen(
+    override suspend fun captureScreen(
         settings: AgentSettings,
-        setOverlayVisible: ((Boolean) -> Unit)? = null
+        allowTextOnly: Boolean,
+        setOverlayVisible: ((Boolean) -> Unit)?
     ): Result<ScreenSnapshot> {
         val (width, height) = getScreenMetrics()
-        val root = rootInActiveWindow
-        val activePkg = root?.packageName?.toString()?.takeIf { it != packageName } ?: currentPackageName
-        val nodes = try {
-            ScreenTreeExtractor.extract(root, width, height)
+        val root = findTargetRoot()
+        val activePkg = root?.packageName?.toString() ?: currentPackageName
+        val nodes = ScreenTreeExtractor.extract(root, width, height)
+
+        val bitmapResult = try {
+            if (setOverlayVisible != null) {
+                withContext(Dispatchers.Main.immediate) { setOverlayVisible(false) }
+                delay(85L)
+            }
+            withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) { captureRawBitmap() }
+                ?: Result.failure(IllegalStateException("Screenshot timed out"))
         } finally {
-            root?.recycle()
-        }
-
-        if (setOverlayVisible != null) {
-            withContext(Dispatchers.Main) { setOverlayVisible(false) }
-            delay(85L)
-        }
-
-        val bitmapResult = captureRawBitmap()
-
-        if (setOverlayVisible != null) {
-            withContext(Dispatchers.Main) { setOverlayVisible(true) }
-        }
-
-        return bitmapResult.mapCatching { hardwareCopy ->
-            try {
-                val base64 = withContext(Dispatchers.Default) {
-                    SetOfMarkRenderer.encodeScreenshot(
-                        source = hardwareCopy,
-                        screenWidth = width,
-                        screenHeight = height,
-                        nodes = nodes,
-                        drawBadges = settings.useSetOfMark,
-                        maxDimension = settings.speedPreset.maxImageDimension,
-                        jpegQuality = settings.speedPreset.jpegQuality
-                    )
-                }
-                ScreenSnapshot(
-                    width = width,
-                    height = height,
-                    packageName = activePkg,
-                    jpegBase64 = base64,
-                    nodes = nodes
-                )
-            } finally {
-                hardwareCopy.recycle()
+            // Must run even when the task is stopped mid-capture, or the HUD stays invisible.
+            if (setOverlayVisible != null) {
+                withContext(NonCancellable + Dispatchers.Main.immediate) { setOverlayVisible(true) }
             }
         }
+
+        val textOnly = ScreenSnapshot(width, height, activePkg, jpegBase64 = "", nodes = nodes)
+        return bitmapResult.fold(
+            onSuccess = { bitmap ->
+                try {
+                    val base64 = withContext(Dispatchers.Default) {
+                        SetOfMarkRenderer.encodeScreenshot(
+                            source = bitmap,
+                            screenWidth = width,
+                            screenHeight = height,
+                            nodes = nodes,
+                            drawBadges = settings.useSetOfMark,
+                            maxDimension = settings.speedPreset.maxImageDimension,
+                            jpegQuality = settings.speedPreset.jpegQuality
+                        )
+                    }
+                    Result.success(textOnly.copy(jpegBase64 = base64))
+                } finally {
+                    bitmap.recycle()
+                }
+            },
+            onFailure = { err ->
+                if (allowTextOnly && nodes.isNotEmpty()) Result.success(textOnly) else Result.failure(err)
+            }
+        )
     }
+
+    override suspend fun isStillOnScreen(node: UiNodeSnapshot): Boolean {
+        val (width, height) = getScreenMetrics()
+        return ScreenTreeExtractor.extract(findTargetRoot(), width, height).any {
+            it.left == node.left && it.top == node.top && it.right == node.right && it.bottom == node.bottom &&
+                it.displayLabel() == node.displayLabel()
+        }
+    }
+
+    override fun launchApp(name: String): Result<String> = AppLauncher.launch(this, name)
+
+    override fun runShortcut(action: AgentAction): Result<String>? = PhoneShortcuts.run(this, action)
 
     private suspend fun captureRawBitmap(): Result<Bitmap> =
         suspendCancellableCoroutine { cont ->
@@ -167,6 +208,7 @@ class AirDiveAccessibilityService : AccessibilityService() {
                             ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "Screenshot interval too short — retrying"
                             ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "Accessibility screenshot permission missing"
                             ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY -> "Invalid display for screenshot"
+                            ERROR_SECURE_WINDOW -> "This app does not allow screenshots"
                             else -> "Screenshot failed (code $errorCode)"
                         }
                         cont.resume(Result.failure(IllegalStateException(reason)))
@@ -175,7 +217,7 @@ class AirDiveAccessibilityService : AccessibilityService() {
             )
         }
 
-    suspend fun performTap(x: Float, y: Float, durationMs: Long = 80L): Boolean {
+    override suspend fun performTap(x: Float, y: Float, durationMs: Long): Boolean {
         val (w, h) = getScreenMetrics()
         val cx = x.coerceIn(2f, (w - 2).toFloat())
         val cy = y.coerceIn(2f, (h - 2).toFloat())
@@ -184,23 +226,23 @@ class AirDiveAccessibilityService : AccessibilityService() {
         return dispatchGestureSuspend(GestureDescription.Builder().addStroke(stroke).build())
     }
 
-    suspend fun performDoubleTap(x: Float, y: Float): Boolean {
+    override suspend fun performDoubleTap(x: Float, y: Float): Boolean {
         val ok1 = performTap(x, y, 60L)
         delay(90L)
         val ok2 = performTap(x, y, 60L)
         return ok1 && ok2
     }
 
-    suspend fun performLongPress(x: Float, y: Float, durationMs: Long = 700L): Boolean {
+    override suspend fun performLongPress(x: Float, y: Float, durationMs: Long): Boolean {
         return performTap(x, y, durationMs.coerceIn(500L, 2500L))
     }
 
-    suspend fun performSwipe(
+    override suspend fun performSwipe(
         x1: Float,
         y1: Float,
         x2: Float,
         y2: Float,
-        durationMs: Long = 320L
+        durationMs: Long
     ): Boolean {
         val (w, h) = getScreenMetrics()
         val sx = x1.coerceIn(2f, (w - 2).toFloat())
@@ -215,7 +257,7 @@ class AirDiveAccessibilityService : AccessibilityService() {
         return dispatchGestureSuspend(GestureDescription.Builder().addStroke(stroke).build())
     }
 
-    suspend fun performDirectionalScroll(direction: String): Boolean {
+    override suspend fun performDirectionalScroll(direction: String): Boolean {
         val (w, h) = getScreenMetrics()
         val cx = w * 0.5f
         val cy = h * 0.5f
@@ -229,49 +271,51 @@ class AirDiveAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Types text into an editable field. If targetCenter is given, taps it first to focus,
-     * then sets text via ACTION_SET_TEXT (with clipboard paste fallback) and optional IME enter.
+     * Types into an editable field. If a target is given, taps it first and waits for a field to take
+     * focus: many search bars are plain buttons that open a new screen with the real text box.
      */
-    suspend fun performTypeText(
+    override suspend fun performTypeText(
         text: String,
-        targetX: Float? = null,
-        targetY: Float? = null,
-        submit: Boolean = false
-    ): Boolean {
+        targetX: Float?,
+        targetY: Float?,
+        submit: Boolean
+    ): TypeResult {
         if (targetX != null && targetY != null) {
-            performTap(targetX, targetY)
+            performTap(targetX, targetY, 80L)
             delay(280L)
         }
 
-        val root = rootInActiveWindow ?: return false
-        try {
-            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                ?: findEditableNode(root, targetX, targetY)
-                ?: return false
-
-            try {
-                val args = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-                }
-                var typed = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                if (!typed) {
-                    // Fallback: copy to clipboard and invoke ACTION_PASTE
-                    val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("airdive_input", text))
-                    focused.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                    typed = focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-                }
-                if (typed && submit) {
-                    delay(180L)
-                    focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-                }
-                return typed
-            } finally {
-                focused.recycle()
-            }
-        } finally {
-            root.recycle()
+        val field = awaitEditableField(targetX, targetY) ?: return TypeResult.NO_FIELD
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
+        var typed = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (!typed) {
+            // Fallback: copy to clipboard and invoke ACTION_PASTE
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("airdive_input", text))
+            field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            typed = field.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        }
+        if (!typed) return TypeResult.REJECTED
+        if (!submit) return TypeResult.TYPED
+
+        delay(180L)
+        val submitted = field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        return if (submitted) TypeResult.TYPED else TypeResult.TYPED_NOT_SUBMITTED
+    }
+
+    private suspend fun awaitEditableField(targetX: Float?, targetY: Float?): AccessibilityNodeInfo? {
+        repeat(FIELD_POLLS) { attempt ->
+            findTargetRoot()?.let { root ->
+                val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
+                // Fall back to an unfocused field only once focus has had time to settle.
+                (focused ?: if (attempt >= 3) findEditableNode(root, targetX, targetY) else null)
+                    ?.let { return it }
+            }
+            delay(FIELD_POLL_MS)
+        }
+        return null
     }
 
     private fun findEditableNode(
@@ -308,7 +352,7 @@ class AirDiveAccessibilityService : AccessibilityService() {
         return fallbackEditable
     }
 
-    fun performSystemAction(action: String): Boolean {
+    override fun performSystemAction(action: String): Boolean {
         val code = when (action.lowercase().trim()) {
             "back" -> GLOBAL_ACTION_BACK
             "home" -> GLOBAL_ACTION_HOME
@@ -341,6 +385,13 @@ class AirDiveAccessibilityService : AccessibilityService() {
         }
 
     companion object {
+        private const val SCREENSHOT_TIMEOUT_MS = 4000L
+        private const val FIELD_POLLS = 9
+        private const val FIELD_POLL_MS = 220L
+
+        /** AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW, added in API 34. */
+        private const val ERROR_SECURE_WINDOW = 6
+
         @Volatile
         var instance: AirDiveAccessibilityService? = null
             private set

@@ -1,7 +1,19 @@
 package com.airdive.agent.model
 
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.descriptors.nullable
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlin.math.roundToInt
 
 enum class ProviderType(val label: String) {
     GEMINI("Google Gemini (Free AI Studio / Pro)"),
@@ -93,7 +105,10 @@ object GeminiPresets {
 
 data class AgentSettings(
     val provider: ProviderType = ProviderType.GEMINI,
+    /** Google AI Studio key. Never sent to any other provider. */
     val apiKey: String = "",
+    /** Key for the OpenAI-compatible endpoint. Never sent to Google. */
+    val openAiApiKey: String = "",
     val modelName: String = "gemini-3.5-flash-lite",
     val openAiBaseUrl: String = "https://openrouter.ai/api/v1",
     val openAiModelName: String = "google/gemma-3-27b-it:free",
@@ -104,8 +119,21 @@ data class AgentSettings(
     val confirmSensitiveActions: Boolean = true,
     val useSetOfMark: Boolean = true,
     val customInstructions: String = "",
-    val maxStepsPerTurn: Int = 15
+    val maxStepsPerTurn: Int = 20,
+    /** BCP-47 tag for speech recognition and TTS, or blank for the phone's own language. */
+    val voiceLanguageTag: String = ""
 ) {
+    val activeApiKey: String
+        get() = when (provider) {
+            ProviderType.GEMINI -> apiKey.trim()
+            ProviderType.OPENAI_COMPATIBLE -> openAiApiKey.trim()
+        }
+
+    /** True when requests can be sent: a key is present, or the endpoint is a local server. */
+    val hasUsableCredentials: Boolean
+        get() = activeApiKey.isNotEmpty() ||
+            (provider == ProviderType.OPENAI_COMPATIBLE && EndpointPolicy.isLocalNetwork(openAiBaseUrl))
+
     val activeModel: String
         get() = when (provider) {
             ProviderType.GEMINI -> modelName.trim().ifEmpty { "gemini-3.5-flash-lite" }
@@ -126,7 +154,8 @@ data class UiNodeSnapshot(
     val isClickable: Boolean,
     val isEditable: Boolean,
     val isScrollable: Boolean,
-    val isChecked: Boolean? = null
+    val isChecked: Boolean? = null,
+    val isPassword: Boolean = false
 ) {
     val centerX: Int get() = (left + right) / 2
     val centerY: Int get() = (top + bottom) / 2
@@ -135,7 +164,7 @@ data class UiNodeSnapshot(
 
     fun displayLabel(): String {
         val primary = text.ifBlank { contentDescription }.ifBlank { resourceId.substringAfterLast('/') }
-        return primary.trim().take(60)
+        return primary.trim().take(120)
     }
 }
 
@@ -146,25 +175,74 @@ data class ScreenSnapshot(
     val jpegBase64: String,
     val nodes: List<UiNodeSnapshot>,
     val timestampMs: Long = System.currentTimeMillis()
-)
+) {
+    /** The element an action refers to: by badge id, else the smallest element under its coordinates. */
+    fun targetOf(action: AgentAction): UiNodeSnapshot? {
+        action.elementId?.let { id -> nodes.firstOrNull { it.id == id }?.let { return it } }
+        val nx = action.x ?: return null
+        val ny = action.y ?: return null
+        val px = nx.coerceIn(0, 1000) * width / 1000
+        val py = ny.coerceIn(0, 1000) * height / 1000
+        return nodes
+            .filter { px in it.left..it.right && py in it.top..it.bottom }
+            .minByOrNull { it.width.toLong() * it.height }
+    }
+
+    /** Identifies what is on screen, so the agent can tell when an action changed nothing. */
+    val fingerprint: Int?
+        get() = if (nodes.isEmpty()) null else {
+            nodes.fold(packageName.hashCode()) { acc, n ->
+                31 * acc + listOf(n.text, n.contentDescription, n.left, n.top, n.right, n.bottom, n.isChecked).hashCode()
+            }
+        }
+}
+
+/**
+ * Accepts the number shapes models really return for integer fields: 500, 500.0 and "500".
+ * Anything else becomes null instead of failing the whole reply.
+ */
+object LenientIntSerializer : KSerializer<Int?> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("LenientInt", PrimitiveKind.STRING).nullable
+
+    override fun deserialize(decoder: Decoder): Int? {
+        val element = (decoder as JsonDecoder).decodeJsonElement()
+        val value = (element as? JsonPrimitive)?.contentOrNull?.trim()?.toDoubleOrNull()
+        return value?.takeIf { it.isFinite() }?.roundToInt()
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    override fun serialize(encoder: Encoder, value: Int?) {
+        if (value == null) encoder.encodeNull() else encoder.encodeInt(value)
+    }
+}
+
+private typealias LenientInt = @Serializable(with = LenientIntSerializer::class) Int?
 
 @Serializable
 data class AgentAction(
     val type: String,
-    @SerialName("element_id") val elementId: Int? = null,
-    val x: Int? = null,
-    val y: Int? = null,
-    val x2: Int? = null,
-    val y2: Int? = null,
-    val width: Int? = null,
-    val height: Int? = null,
+    @SerialName("element_id") val elementId: LenientInt = null,
+    val x: LenientInt = null,
+    val y: LenientInt = null,
+    val x2: LenientInt = null,
+    val y2: LenientInt = null,
+    val width: LenientInt = null,
+    val height: LenientInt = null,
     val text: String? = null,
     val direction: String? = null,
     @SerialName("app_name") val appName: String? = null,
-    @SerialName("duration_ms") val durationMs: Long? = null,
+    @SerialName("duration_ms") val durationMs: LenientInt = null,
     val label: String? = null,
     val color: String? = null,
-    val submit: Boolean? = null
+    val submit: Boolean? = null,
+    val url: String? = null,
+    val query: String? = null,
+    val phone: String? = null,
+    val hour: LenientInt = null,
+    val minute: LenientInt = null,
+    val seconds: LenientInt = null,
+    val command: String? = null
 )
 
 @Serializable
@@ -244,13 +322,12 @@ data class SessionMessage(
 
 data class AgentUiState(
     val phase: AgentPhase = AgentPhase.IDLE,
-    val statusLine: String = "Ready — tap mic or type",
+    val statusLine: String = "Tap the mic or type",
     val partialTranscript: String = "",
     val currentStep: Int = 0,
-    val maxSteps: Int = 15,
+    val maxSteps: Int = 20,
     val isOverlayRunning: Boolean = false,
     val isAccessibilityConnected: Boolean = false,
-    val isMuted: Boolean = false,
     val mode: AgentMode = AgentMode.FULL_CONTROL,
     val pendingConfirmation: PendingConfirmation? = null,
     val annotations: List<OverlayAnnotation> = emptyList(),

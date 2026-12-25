@@ -26,57 +26,88 @@ object AppLauncher {
         }.distinctBy { it.packageName }
     }
 
+    private val fillerWords = setOf("the", "app", "application", "open", "launch", "start", "my", "please", "a", "an")
+
+    /** Package parts that say nothing about which app it is ("google" is in dozens of packages). */
+    private val genericPackageParts = setOf(
+        "com", "org", "net", "android", "google", "app", "apps", "mobile", "client", "main", "free", "in", "co", "io"
+    )
+
+    /**
+     * Finds the app the user meant, tolerating filler words ("open the camera app"), spacing
+     * ("you tube") and small speech-recognition slips ("watsapp"). Returns null rather than guessing.
+     */
     fun findBestMatch(apps: List<LaunchableApp>, query: String): LaunchableApp? {
-        val normalized = query.trim().lowercase()
-        if (normalized.isEmpty()) return null
+        val exactPackage = query.trim().lowercase()
+        apps.firstOrNull { it.packageName.lowercase() == exactPackage }?.let { return it }
 
-        // 1. Exact package or label match
-        apps.firstOrNull {
-            it.packageName.lowercase() == normalized || it.label.lowercase() == normalized
-        }?.let { return it }
+        val rawWords = words(query)
+        if (rawWords.isEmpty()) return null
+        val queryWords = rawWords.filterNot { it in fillerWords }.ifEmpty { rawWords }
 
-        // 2. Label starts with query
-        apps.firstOrNull {
-            it.label.lowercase().startsWith(normalized)
-        }?.let { return it }
-
-        // 3. Substring match on label or package name
-        apps.firstOrNull {
-            it.label.lowercase().contains(normalized) || it.packageName.lowercase().contains(normalized)
-        }?.let { return it }
-
-        // 4. Token overlap match (e.g. "Google Maps" vs "Maps")
-        val tokens = normalized.split(Regex("\\s+")).filter { it.length >= 2 }
-        if (tokens.isNotEmpty()) {
-            return apps.maxByOrNull { app ->
-                val hay = "${app.label.lowercase()} ${app.packageName.lowercase()}"
-                tokens.count { hay.contains(it) }
-            }?.takeIf { app ->
-                val hay = "${app.label.lowercase()} ${app.packageName.lowercase()}"
-                tokens.any { hay.contains(it) }
-            }
-        }
-        return null
+        return apps
+            .map { it to score(it, queryWords) }
+            .filter { it.second > 0 }
+            // On equal scores the shorter label is the closer match ("Maps" over "Maps Go Navigation").
+            .maxWithOrNull(compareBy({ it.second }, { -it.first.label.length }))
+            ?.first
     }
 
-    fun launch(context: Context, appNameOrPackage: String): Result<String> {
-        val pm = context.packageManager
+    private fun score(app: LaunchableApp, queryWords: List<String>): Int {
+        val labelWords = words(app.label)
+        val label = labelWords.joinToString("")
+        val wanted = queryWords.joinToString("")
+        val packageWords = app.packageName.lowercase().split('.', '_').filterNot { it in genericPackageParts }
 
-        // Direct package attempt first
-        pm.getLaunchIntentForPackage(appNameOrPackage.trim())?.let { direct ->
-            direct.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-            context.startActivity(direct)
-            return Result.success("Opened $appNameOrPackage")
+        return when {
+            label == wanted -> 100
+            wanted.length >= 3 && label.startsWith(wanted) -> 90
+            queryWords.all { it in labelWords } -> 85
+            // "Google Maps" for an app labelled just "Maps": every label word was said,
+            // and the extra words come from the package's maker.
+            labelWords.isNotEmpty() && labelWords.all { it in queryWords } &&
+                (queryWords - labelWords.toSet()).all { app.packageName.lowercase().contains(it) } -> 80
+            wanted.length >= 4 && label.contains(wanted) -> 70
+            wanted.length >= 4 && wanted in packageWords -> 60
+            wanted.length >= 5 && editDistance(label, wanted) <= wanted.length / 5 -> 50
+            else -> 0
         }
+    }
 
-        val apps = listLaunchableApps(context)
-        val match = findBestMatch(apps, appNameOrPackage)
-            ?: return Result.failure(IllegalArgumentException("App \"$appNameOrPackage\" not found on device"))
+    private fun words(text: String): List<String> =
+        text.lowercase().split(Regex("[^\\p{L}\\p{M}\\p{N}]+")).filter { it.isNotEmpty() }
 
-        val launchIntent = pm.getLaunchIntentForPackage(match.packageName)
-            ?: return Result.failure(IllegalStateException("Cannot launch ${match.label}"))
-        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-        context.startActivity(launchIntent)
-        return Result.success("Opened ${match.label}")
+    private fun editDistance(a: String, b: String): Int {
+        var previous = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            val current = IntArray(b.length + 1)
+            current[0] = i
+            for (j in 1..b.length) {
+                val substitution = previous[j - 1] + if (a[i - 1] == b[j - 1]) 0 else 1
+                current[j] = minOf(previous[j] + 1, current[j - 1] + 1, substitution)
+            }
+            previous = current
+        }
+        return previous[b.length]
+    }
+
+    fun launch(context: Context, appNameOrPackage: String): Result<String> = runCatching {
+        val pm = context.packageManager
+        val name = appNameOrPackage.trim()
+        require(name.isNotEmpty()) { "No app name given" }
+
+        val direct = if ('.' in name) pm.getLaunchIntentForPackage(name) else null
+        val (intent, label) = if (direct != null) {
+            direct to name
+        } else {
+            val match = findBestMatch(listLaunchableApps(context), name)
+                ?: throw IllegalArgumentException("App \"$name\" is not installed on this phone")
+            val found = pm.getLaunchIntentForPackage(match.packageName)
+                ?: throw IllegalStateException("Cannot launch ${match.label}")
+            found to match.label
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        context.startActivity(intent)
+        "Opened $label"
     }
 }

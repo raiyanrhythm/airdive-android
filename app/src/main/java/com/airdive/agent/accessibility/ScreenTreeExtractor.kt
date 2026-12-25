@@ -10,8 +10,10 @@ import com.airdive.agent.model.UiNodeSnapshot
  */
 object ScreenTreeExtractor {
 
-    private const val MAX_NODES = 75
-    private const val OWN_PACKAGE = "com.airdive.agent"
+    private const val MAX_NODES = 90
+    private const val MAX_DEPTH = 60
+    private const val MAX_ABSORBED_LABELS = 4
+    private const val MAX_LABEL = 120
 
     fun extract(
         root: AccessibilityNodeInfo?,
@@ -23,10 +25,8 @@ object ScreenTreeExtractor {
         val candidates = mutableListOf<RawNode>()
         val seenBounds = HashSet<String>()
 
-        fun traverse(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 28) return
-            val pkg = node.packageName?.toString().orEmpty()
-            if (pkg == OWN_PACKAGE) return
+        fun traverse(node: AccessibilityNodeInfo?, depth: Int, labelAbsorbed: Boolean) {
+            if (node == null || depth > MAX_DEPTH) return
             if (!node.isVisibleToUser) return
 
             val rect = Rect()
@@ -39,16 +39,29 @@ object ScreenTreeExtractor {
             val w = clippedRight - clippedLeft
             val h = clippedBottom - clippedTop
 
-            val text = node.text?.toString()?.trim().orEmpty()
+            var text = node.text?.toString()?.trim().orEmpty()
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
             val resId = node.viewIdResourceName?.substringAfterLast('/')?.trim().orEmpty()
             val cls = node.className?.toString()?.substringAfterLast('.')?.trim().orEmpty()
 
             val isInteractive = node.isClickable || node.isEditable || node.isLongClickable || node.isCheckable
             val isScrollable = node.isScrollable
-            val hasLabel = text.isNotEmpty() || desc.isNotEmpty()
 
-            if (w >= 14 && h >= 14 && (isInteractive || hasLabel || isScrollable)) {
+            // Most rows and cards are a clickable box whose words live in child views. Give the box
+            // its children's words, so the agent and the safety check both know what it does.
+            var absorbsChildLabels = false
+            if ((node.isClickable || node.isLongClickable) && text.isEmpty() && desc.isEmpty()) {
+                val childLabels = collectPassiveLabels(node)
+                val joined = childLabels.joinToString(" · ")
+                if (childLabels.size in 1..MAX_ABSORBED_LABELS && joined.length <= MAX_LABEL) {
+                    text = joined
+                    absorbsChildLabels = true
+                }
+            }
+            val hasLabel = text.isNotEmpty() || desc.isNotEmpty()
+            val alreadyInParent = labelAbsorbed && !isInteractive && !isScrollable
+
+            if (!alreadyInParent && w >= 14 && h >= 14 && (isInteractive || hasLabel || isScrollable)) {
                 // Skip full-screen container wrappers unless they carry actual text/editability
                 val coversWholeScreen = w > screenWidth * 0.94 && h > screenHeight * 0.88
                 if (!coversWholeScreen || node.isEditable || (hasLabel && !isScrollable)) {
@@ -56,8 +69,8 @@ object ScreenTreeExtractor {
                     if (seenBounds.add(dedupeKey)) {
                         candidates.add(
                             RawNode(
-                                text = text.take(80),
-                                contentDescription = desc.take(80),
+                                text = text.take(MAX_LABEL),
+                                contentDescription = desc.take(MAX_LABEL),
                                 className = cls,
                                 resourceId = resId.take(40),
                                 left = clippedLeft,
@@ -68,6 +81,7 @@ object ScreenTreeExtractor {
                                 isEditable = node.isEditable,
                                 isScrollable = isScrollable,
                                 isChecked = if (node.isCheckable) node.isChecked else null,
+                                isPassword = node.isPassword,
                                 priority = computePriority(isInteractive, node.isEditable, hasLabel, isScrollable)
                             )
                         )
@@ -80,7 +94,7 @@ object ScreenTreeExtractor {
                 val child = node.getChild(i)
                 if (child != null) {
                     try {
-                        traverse(child, depth + 1)
+                        traverse(child, depth + 1, labelAbsorbed || absorbsChildLabels)
                     } finally {
                         child.recycle()
                     }
@@ -88,7 +102,7 @@ object ScreenTreeExtractor {
             }
         }
 
-        traverse(root, 0)
+        traverse(root, 0, labelAbsorbed = false)
 
         return candidates
             .sortedWith(compareByDescending<RawNode> { it.priority }.thenBy { it.top }.thenBy { it.left })
@@ -108,9 +122,27 @@ object ScreenTreeExtractor {
                     isClickable = raw.isClickable,
                     isEditable = raw.isEditable,
                     isScrollable = raw.isScrollable,
-                    isChecked = raw.isChecked
+                    isChecked = raw.isChecked,
+                    isPassword = raw.isPassword
                 )
             }
+    }
+
+    /** Labels of descendants that cannot be tapped themselves. */
+    private fun collectPassiveLabels(parent: AccessibilityNodeInfo, depth: Int = 0): List<String> {
+        if (depth > 6) return emptyList()
+        val labels = mutableListOf<String>()
+        for (i in 0 until parent.childCount) {
+            val child = parent.getChild(i) ?: continue
+            if (child.isVisibleToUser && !child.isClickable && !child.isEditable && !child.isCheckable) {
+                val own = child.text?.toString()?.trim().orEmpty()
+                    .ifEmpty { child.contentDescription?.toString()?.trim().orEmpty() }
+                if (own.isNotEmpty()) labels.add(own)
+                labels.addAll(collectPassiveLabels(child, depth + 1))
+            }
+            if (labels.size > MAX_ABSORBED_LABELS) return labels
+        }
+        return labels.distinct()
     }
 
     private fun computePriority(
@@ -149,6 +181,7 @@ object ScreenTreeExtractor {
             val ny = ((node.centerY.toFloat() / screenHeight.coerceAtLeast(1)) * 1000f).toInt().coerceIn(0, 1000)
             val flags = buildList {
                 if (node.isEditable) add("input")
+                if (node.isPassword) add("password")
                 if (node.isClickable) add("tap")
                 if (node.isScrollable) add("scroll")
                 if (node.isChecked != null) add(if (node.isChecked) "checked" else "unchecked")
@@ -177,6 +210,7 @@ object ScreenTreeExtractor {
         val isEditable: Boolean,
         val isScrollable: Boolean,
         val isChecked: Boolean?,
+        val isPassword: Boolean,
         val priority: Int
     )
 }

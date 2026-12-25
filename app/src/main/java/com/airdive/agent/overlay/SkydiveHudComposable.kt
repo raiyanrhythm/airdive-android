@@ -82,15 +82,15 @@ interface HudCallbacks {
     fun onApproveConfirmation(approved: Boolean)
     fun onOpenMainApp()
     fun onCloseOverlay()
-    fun onInputFocusModeChanged(needsKeyboard: Boolean)
+    fun onExpandedChange(expanded: Boolean)
 }
 
 @Composable
 fun SkydiveHudContent(
     state: AgentUiState,
+    expanded: Boolean,
     callbacks: HudCallbacks
 ) {
-    var expanded by remember { mutableStateOf(false) }
     var draftText by remember { mutableStateOf("") }
 
     val isBusy = state.phase == AgentPhase.THINKING || state.phase == AgentPhase.ACTING
@@ -121,7 +121,7 @@ fun SkydiveHudContent(
 
     Column(
         modifier = Modifier
-            .widthIn(min = 240.dp, max = 340.dp)
+            .widthIn(min = 260.dp, max = 360.dp)
             .clip(RoundedCornerShape(24.dp))
             .background(Color(0xEB0B1120))
             .border(
@@ -148,7 +148,7 @@ fun SkydiveHudContent(
             // Animated status orb (tap to toggle expand)
             Box(
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(42.dp)
                     .scale(if (isListening || isBusy) pulseScale else 1f)
                     .clip(CircleShape)
                     .background(
@@ -157,14 +157,13 @@ fun SkydiveHudContent(
                         )
                     )
                     .clickable {
-                        expanded = !expanded
-                        callbacks.onInputFocusModeChanged(expanded)
+                        callbacks.onExpandedChange(!expanded)
                     },
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Rounded.AutoAwesome,
-                    contentDescription = "Expand HUD",
+                    contentDescription = if (expanded) "Collapse AirDive" else "Expand AirDive",
                     tint = Color.White,
                     modifier = Modifier.size(18.dp)
                 )
@@ -177,8 +176,7 @@ fun SkydiveHudContent(
                 modifier = Modifier
                     .weight(1f)
                     .clickable {
-                        expanded = !expanded
-                        callbacks.onInputFocusModeChanged(expanded)
+                        callbacks.onExpandedChange(!expanded)
                     }
             ) {
                 Text(
@@ -190,7 +188,8 @@ fun SkydiveHudContent(
                     color = Color.White,
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+                    // Questions and errors have to be readable without opening the drawer.
+                    maxLines = if (isBusy) 1 else 3,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
@@ -210,13 +209,13 @@ fun SkydiveHudContent(
             IconButton(
                 onClick = { callbacks.onToggleListening() },
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(42.dp)
                     .clip(CircleShape)
                     .background(if (isListening) Color(0xFF0284C7) else Color(0xFF1E293B))
             ) {
                 Icon(
                     imageVector = if (isListening) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                    contentDescription = "Voice",
+                    contentDescription = if (isListening) "Finish speaking" else "Speak",
                     tint = Color.White,
                     modifier = Modifier.size(18.dp)
                 )
@@ -227,11 +226,10 @@ fun SkydiveHudContent(
             // Switch to typing button (Skydive voice <-> text in one session)
             IconButton(
                 onClick = {
-                    expanded = !expanded
-                    callbacks.onInputFocusModeChanged(expanded)
+                    callbacks.onExpandedChange(!expanded)
                 },
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(42.dp)
                     .clip(CircleShape)
                     .background(if (expanded) Color(0xFF4F46E5) else Color(0xFF1E293B))
             ) {
@@ -249,7 +247,7 @@ fun SkydiveHudContent(
                 IconButton(
                     onClick = { callbacks.onStopAgent() },
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(42.dp)
                         .clip(CircleShape)
                         .background(Color(0xFFDC2626))
                 ) {
@@ -265,7 +263,7 @@ fun SkydiveHudContent(
                 IconButton(
                     onClick = { callbacks.onClearAnnotations() },
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(42.dp)
                         .clip(CircleShape)
                         .background(Color(0xFF334155))
                 ) {
@@ -293,7 +291,7 @@ fun SkydiveHudContent(
                         .padding(10.dp)
                 ) {
                     Text(
-                        text = "Confirm Sensitive Action",
+                        text = "Allow this?",
                         color = Color(0xFFFCD34D),
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold
@@ -303,7 +301,7 @@ fun SkydiveHudContent(
                         text = "${pending.summary} (${pending.reason})",
                         color = Color.White,
                         fontSize = 12.sp,
-                        maxLines = 2
+                        maxLines = 4
                     )
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -315,7 +313,7 @@ fun SkydiveHudContent(
                                 .clickable { callbacks.onApproveConfirmation(true) }
                         ) {
                             Row(
-                                modifier = Modifier.padding(vertical = 6.dp),
+                                modifier = Modifier.padding(vertical = 12.dp),
                                 horizontalArrangement = Arrangement.Center,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -332,7 +330,7 @@ fun SkydiveHudContent(
                                 .clickable { callbacks.onApproveConfirmation(false) }
                         ) {
                             Row(
-                                modifier = Modifier.padding(vertical = 6.dp),
+                                modifier = Modifier.padding(vertical = 12.dp),
                                 horizontalArrangement = Arrangement.Center,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -365,7 +363,7 @@ fun SkydiveHudContent(
                         modifier = Modifier.clickable { callbacks.onToggleMode() }
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
@@ -387,17 +385,16 @@ fun SkydiveHudContent(
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         IconButton(
                             onClick = { callbacks.onOpenMainApp() },
-                            modifier = Modifier.size(28.dp)
+                            modifier = Modifier.size(40.dp)
                         ) {
                             Icon(Icons.Rounded.OpenInNew, "Open App", tint = Color(0xFF94A3B8), modifier = Modifier.size(16.dp))
                         }
                         IconButton(
                             onClick = {
-                                expanded = false
-                                callbacks.onInputFocusModeChanged(false)
+                                callbacks.onExpandedChange(false)
                                 callbacks.onCloseOverlay()
                             },
-                            modifier = Modifier.size(28.dp)
+                            modifier = Modifier.size(40.dp)
                         ) {
                             Icon(Icons.Rounded.Close, "Close Overlay", tint = Color(0xFFF87171), modifier = Modifier.size(16.dp))
                         }
@@ -479,8 +476,7 @@ fun SkydiveHudContent(
                                     if (clean.isNotEmpty()) {
                                         callbacks.onSubmitText(clean)
                                         draftText = ""
-                                        expanded = false
-                                        callbacks.onInputFocusModeChanged(false)
+                                        callbacks.onExpandedChange(false)
                                     }
                                 }
                             ),
@@ -490,7 +486,7 @@ fun SkydiveHudContent(
                     Spacer(Modifier.width(6.dp))
                     Box(
                         modifier = Modifier
-                            .size(28.dp)
+                            .size(40.dp)
                             .clip(CircleShape)
                             .background(Color(0xFF38BDF8))
                             .clickable {
@@ -498,8 +494,7 @@ fun SkydiveHudContent(
                                 if (clean.isNotEmpty()) {
                                     callbacks.onSubmitText(clean)
                                     draftText = ""
-                                    expanded = false
-                                    callbacks.onInputFocusModeChanged(false)
+                                    callbacks.onExpandedChange(false)
                                 }
                             },
                         contentAlignment = Alignment.Center
