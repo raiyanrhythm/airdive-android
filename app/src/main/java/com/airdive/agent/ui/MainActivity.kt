@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -72,11 +73,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -102,7 +105,9 @@ import com.airdive.agent.model.MessageRole
 import com.airdive.agent.model.ProviderType
 import com.airdive.agent.model.SpeedPreset
 import com.airdive.agent.overlay.SkydiveOverlayService
+import com.airdive.agent.voice.VoiceLanguages
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -147,11 +152,23 @@ private fun AirDiveMainScreen() {
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { permissionRefreshKey++ }
+    ) { granted ->
+        permissionRefreshKey++
+        when {
+            !granted -> openAppSettingsIfBlocked(context, Manifest.permission.RECORD_AUDIO)
+            // A running HUD was started without microphone access and has to pick it up.
+            runtime.uiState.value.isOverlayRunning -> SkydiveOverlayService.start(context)
+        }
+    }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { permissionRefreshKey++ }
+    ) { granted ->
+        permissionRefreshKey++
+        if (!granted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            openAppSettingsIfBlocked(context, Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     val hasOverlay = remember(permissionRefreshKey) { Settings.canDrawOverlays(context) }
     val hasMic = remember(permissionRefreshKey) {
@@ -164,11 +181,10 @@ private fun AirDiveMainScreen() {
             true
         }
     }
-    val hasApiKey = settings.apiKey.isNotBlank() ||
-        (settings.provider == ProviderType.OPENAI_COMPATIBLE &&
-            (settings.openAiBaseUrl.contains("localhost") || settings.openAiBaseUrl.contains("127.0.0.1")))
+    val hasApiKey = settings.hasUsableCredentials
 
     Scaffold(
+        modifier = Modifier.imePadding(),
         containerColor = AirDiveColors.Background,
         bottomBar = {
             NavigationBar(containerColor = AirDiveColors.Surface) {
@@ -274,6 +290,18 @@ private fun AirDiveMainScreen() {
     }
 }
 
+/** After two refusals Android no longer shows the question, so the only way left is the settings page. */
+private fun openAppSettingsIfBlocked(context: Context, permission: String) {
+    val activity = context as? ComponentActivity ?: return
+    if (!activity.shouldShowRequestPermissionRationale(permission)) openAppSettings(context)
+}
+
+private fun openAppSettings(context: Context) {
+    context.startActivity(
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+    )
+}
+
 @Composable
 private fun HomeTab(
     modifier: Modifier,
@@ -293,6 +321,7 @@ private fun HomeTab(
     onRunSamplePrompt: (String) -> Unit,
     onClearSession: () -> Unit
 ) {
+    val context = LocalContext.current
     val allReady = hasApiKey && hasOverlay && uiState.isAccessibilityConnected && hasMic
 
     LazyColumn(
@@ -371,10 +400,11 @@ private fun HomeTab(
 
                 Spacer(Modifier.height(14.dp))
 
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                // Stacked, so both stay readable on narrow phones and with large text.
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Button(
                         onClick = onToggleOverlayService,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (uiState.isOverlayRunning) AirDiveColors.Danger else AirDiveColors.Primary,
@@ -394,6 +424,7 @@ private fun HomeTab(
 
                     OutlinedButton(
                         onClick = onToggleMode,
+                        modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(14.dp)
                     ) {
                         Icon(
@@ -441,6 +472,16 @@ private fun HomeTab(
                     actionLabel = if (uiState.isAccessibilityConnected) "Active" else "Enable",
                     onClick = onOpenAccessibility
                 )
+                if (!uiState.isAccessibilityConnected && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    Text(
+                        "Switch grayed out? Tap here, then ⋮ at the top right, then \"Allow restricted settings\", and try again.",
+                        color = AirDiveColors.Warning,
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .clickable { openAppSettings(context) }
+                            .padding(start = 32.dp, top = 6.dp, bottom = 10.dp)
+                    )
+                }
                 ChecklistRow(
                     title = "Microphone Access",
                     subtitle = "For voice commands and mid-task steering",
@@ -465,6 +506,7 @@ private fun HomeTab(
             SectionCard(title = "Try Saying or Tapping") {
                 val samples = listOf(
                     "Open YouTube and search lo-fi beats",
+                    "Set an alarm for 6:30 tomorrow",
                     "Open Settings and show me Battery usage",
                     "Highlight the main buttons on this screen",
                     "Open Chrome and search weather today"
@@ -550,6 +592,28 @@ private fun HomeTab(
     }
 }
 
+/**
+ * Text being edited. Follows the stored value until the user types, then keeps what they typed:
+ * a slower save finishing in the background must not take characters back out of the field.
+ */
+@Composable
+private fun rememberDraft(stored: String, resetKey: Any? = Unit): MutableState<String> {
+    val edited = remember(resetKey) { mutableStateOf<String?>(null) }
+    val current = rememberUpdatedState(stored)
+    return remember(resetKey) {
+        object : MutableState<String> {
+            override var value: String
+                get() = edited.value ?: current.value
+                set(text) {
+                    edited.value = text
+                }
+
+            override fun component1() = value
+            override fun component2(): (String) -> Unit = { value = it }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AiSetupTab(
@@ -561,11 +625,15 @@ private fun AiSetupTab(
     val llmClient = AirDiveApp.instance.runtime.llmClient
     val scope = rememberCoroutineScope()
 
-    var apiKeyDraft by remember(settings.apiKey) { mutableStateOf(settings.apiKey) }
+    val isGemini = settings.provider == ProviderType.GEMINI
+    var apiKeyDraft by rememberDraft(
+        stored = if (isGemini) settings.apiKey else settings.openAiApiKey,
+        resetKey = settings.provider
+    )
     var showKey by remember { mutableStateOf(false) }
-    var modelDraft by remember(settings.modelName) { mutableStateOf(settings.modelName) }
-    var baseUrlDraft by remember(settings.openAiBaseUrl) { mutableStateOf(settings.openAiBaseUrl) }
-    var openAiModelDraft by remember(settings.openAiModelName) { mutableStateOf(settings.openAiModelName) }
+    var modelDraft by rememberDraft(settings.modelName)
+    var baseUrlDraft by rememberDraft(settings.openAiBaseUrl)
+    var openAiModelDraft by rememberDraft(settings.openAiModelName)
 
     var testing by remember { mutableStateOf(false) }
     var testStatus by remember { mutableStateOf<String?>(null) }
@@ -601,7 +669,7 @@ private fun AiSetupTab(
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Google AI Studio gives free API access to Gemini 3.5 Flash-Lite (~15 RPM) and Gemini 3.8 Flash (~5 RPM). Note: a Gemini consumer subscription is separate from API keys, so grab a free AI Studio key below!",
+                    "Google AI Studio gives free API access to Gemini 3.5 Flash-Lite (~15 RPM) and Gemini 3.8 Flash (~5 RPM). Note: a Gemini consumer subscription is separate from API keys, so grab a free AI Studio key below!\n\nPrivacy: on the free tier Google may use what you send, including screenshots of your screen, to improve its products. A paid key turns that off.",
                     color = AirDiveColors.TextPrimary,
                     fontSize = 12.5.sp,
                     lineHeight = 18.sp
@@ -666,7 +734,7 @@ private fun AiSetupTab(
                     value = apiKeyDraft,
                     onValueChange = {
                         apiKeyDraft = it
-                        onSaveSettings { s -> s.copy(apiKey = it) }
+                        onSaveSettings { s -> if (isGemini) s.copy(apiKey = it) else s.copy(openAiApiKey = it) }
                     },
                     label = {
                         Text(
@@ -697,7 +765,8 @@ private fun AiSetupTab(
                             testStatus = null
                             scope.launch {
                                 val latest = settings.copy(
-                                    apiKey = apiKeyDraft.trim(),
+                                    apiKey = if (isGemini) apiKeyDraft.trim() else settings.apiKey,
+                                    openAiApiKey = if (isGemini) settings.openAiApiKey else apiKeyDraft.trim(),
                                     modelName = modelDraft.trim(),
                                     openAiBaseUrl = baseUrlDraft.trim(),
                                     openAiModelName = openAiModelDraft.trim()
@@ -859,7 +928,7 @@ private fun ControlsTab(
     settings: AgentSettings,
     onSaveSettings: ((AgentSettings) -> AgentSettings) -> Unit
 ) {
-    var instructionsDraft by remember(settings.customInstructions) { mutableStateOf(settings.customInstructions) }
+    var instructionsDraft by rememberDraft(settings.customInstructions)
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -899,7 +968,7 @@ private fun ControlsTab(
                             Column {
                                 Text(preset.label, color = Color.White, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                                 Text(
-                                    "Min API interval: ${preset.minApiIntervalMs / 1000.0}s · Image max ${preset.maxImageDimension}px",
+                                    "Up to ${preset.maxCallsPerMinute} AI requests a minute · Image max ${preset.maxImageDimension}px",
                                     color = AirDiveColors.TextSecondary,
                                     fontSize = 11.5.sp
                                 )
@@ -911,10 +980,37 @@ private fun ControlsTab(
         }
 
         item {
+            SectionCard(title = "Voice Languages") {
+                Text(
+                    "Pick every language you speak, your main one first. With two or more you can mix them in one sentence. " +
+                        if (settings.provider == ProviderType.GEMINI) {
+                            "Your recording then goes to Google with your Gemini key, which takes a moment longer and uses some of your quota."
+                        } else {
+                            "This works best with Gemini as the provider. Otherwise it depends on your phone (Android 14 or newer)."
+                        },
+                    color = AirDiveColors.TextSecondary,
+                    fontSize = 11.5.sp
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(VoiceLanguages.options) { option ->
+                        FilterChip(
+                            selected = if (option.tag.isEmpty()) settings.voiceLanguages.isEmpty() else option.tag in settings.voiceLanguages,
+                            onClick = { onSaveSettings { it.copy(voiceLanguages = VoiceLanguages.toggle(it.voiceLanguages, option.tag)) } },
+                            label = { Text(option.label, color = AirDiveColors.TextPrimary, fontSize = 12.5.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AirDiveColors.Primary.copy(alpha = 0.3f)
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
             SectionCard(title = "Voice, Vision & Guardrails") {
                 ToggleRow(
                     title = "Confirm Sensitive Actions",
-                    subtitle = "Pause and ask before tapping Pay, Buy, Delete, Transfer, or Uninstall",
+                    subtitle = "Ask before paying, buying, transferring, deleting, uninstalling, or typing passwords",
                     checked = settings.confirmSensitiveActions,
                     onCheckedChange = { v -> onSaveSettings { it.copy(confirmSensitiveActions = v) } }
                 )
@@ -923,6 +1019,12 @@ private fun ControlsTab(
                     subtitle = "Turn off for silent Skydive-style on-screen text notes only",
                     checked = settings.speakReplies,
                     onCheckedChange = { v -> onSaveSettings { it.copy(speakReplies = v) } }
+                )
+                ToggleRow(
+                    title = "Microphone Start Sound",
+                    subtitle = "Turn off to silence the beep when the mic opens. Your media is muted while you speak",
+                    checked = settings.micSound,
+                    onCheckedChange = { v -> onSaveSettings { it.copy(micSound = v) } }
                 )
                 ToggleRow(
                     title = "Continuous Hands-Free Listen",
@@ -946,9 +1048,9 @@ private fun ControlsTab(
                 )
                 Slider(
                     value = settings.maxStepsPerTurn.toFloat(),
-                    onValueChange = { v -> onSaveSettings { it.copy(maxStepsPerTurn = v.toInt()) } },
-                    valueRange = 5f..30f,
-                    steps = 24,
+                    onValueChange = { v -> onSaveSettings { it.copy(maxStepsPerTurn = v.roundToInt()) } },
+                    valueRange = 5f..40f,
+                    steps = 34,
                     colors = SliderDefaults.colors(
                         thumbColor = AirDiveColors.Primary,
                         activeTrackColor = AirDiveColors.Primary
@@ -991,7 +1093,7 @@ private fun ControlsTab(
                 Icon(Icons.Rounded.Shield, null, tint = AirDiveColors.Success, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    "All screenshots & voice commands go directly from your phone to your chosen AI provider — no AirDive middleman servers.",
+                    "While a task runs, screenshots go straight from your phone to the AI provider you chose. AirDive has no servers of its own. Free Gemini keys let Google use that data to improve its products, so avoid private screens or use a paid key.",
                     color = AirDiveColors.TextSecondary,
                     fontSize = 12.sp
                 )

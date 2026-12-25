@@ -4,6 +4,10 @@ import com.airdive.agent.model.AgentAction
 import com.airdive.agent.model.AgentTurnResponse
 import com.airdive.agent.model.ScreenSnapshot
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
 
 /**
  * Parses LLM JSON responses cleanly (tolerating markdown fences or surrounding text)
@@ -21,20 +25,52 @@ object ActionResponseParser {
         val candidate = extractJsonObject(rawText)
             ?: return Result.failure(IllegalArgumentException("Model did not return valid JSON"))
         return runCatching {
-            json.decodeFromString(AgentTurnResponse.serializer(), candidate)
+            val root = json.parseToJsonElement(candidate).jsonObject
+            // Decode actions one by one: a single malformed action must not discard the whole reply.
+            val actions = (root["actions"] as? JsonArray).orEmpty().mapNotNull { element ->
+                runCatching { json.decodeFromJsonElement(AgentAction.serializer(), element) }.getOrNull()
+            }
+            fun text(key: String): String = (root[key] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val turn = AgentTurnResponse(
+                thought = text("thought"),
+                status = text("status").lowercase().ifEmpty { "continue" },
+                spokenReply = text("spoken_reply"),
+                overlayNote = text("overlay_note"),
+                actions = actions
+            )
+            require("status" in root || turn.actions.isNotEmpty() || turn.spokenReply.isNotEmpty()) {
+                "Model reply had no status, action or answer"
+            }
+            turn
         }
     }
 
+    /** Returns the first complete top-level JSON object, ignoring fences and any text around it. */
     internal fun extractJsonObject(raw: String): String? {
-        val trimmed = raw.trim()
-        // Strip markdown ```json ... ``` fences if present
-        val fenceRegex = Regex("```(?:json)?\\s*(\\{[\\s\\S]*?\\})\\s*```", RegexOption.IGNORE_CASE)
-        fenceRegex.find(trimmed)?.groupValues?.getOrNull(1)?.let { return it.trim() }
-
-        val firstBrace = trimmed.indexOf('{')
-        val lastBrace = trimmed.lastIndexOf('}')
-        if (firstBrace >= 0 && lastBrace > firstBrace) {
-            return trimmed.substring(firstBrace, lastBrace + 1)
+        var start = raw.indexOf('{')
+        while (start >= 0) {
+            var depth = 0
+            var inString = false
+            var escaped = false
+            for (i in start until raw.length) {
+                val c = raw[i]
+                when {
+                    escaped -> escaped = false
+                    inString && c == '\\' -> escaped = true
+                    c == '"' -> inString = !inString
+                    inString -> Unit
+                    c == '{' -> depth++
+                    c == '}' -> if (--depth == 0) {
+                        val candidate = raw.substring(start, i + 1)
+                        if (runCatching { json.parseToJsonElement(candidate).jsonObject }.isSuccess) return candidate
+                        break
+                    }
+                }
+            }
+            start = raw.indexOf('{', start + 1)
+            // A reply that was cut off never closes its outer object. Do not mistake an inner
+            // action object for the reply itself.
+            if (depth > 0) return null
         }
         return null
     }
