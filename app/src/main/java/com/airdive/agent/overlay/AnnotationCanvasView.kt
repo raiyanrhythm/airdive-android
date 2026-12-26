@@ -19,7 +19,13 @@ import kotlin.math.sin
  */
 class AnnotationCanvasView(context: Context) : View(context) {
 
+    init {
+        visibility = INVISIBLE
+    }
+
     private var annotations: List<OverlayAnnotation> = emptyList()
+    private var hiddenForCapture = false
+    private val screenOrigin = IntArray(2)
     private val density = resources.displayMetrics.density
 
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -60,12 +66,27 @@ class AnnotationCanvasView(context: Context) : View(context) {
 
     fun updateAnnotations(items: List<OverlayAnnotation>) {
         annotations = items
+        updateVisibility()
         invalidate()
+    }
+
+    fun setHidden(hidden: Boolean) {
+        hiddenForCapture = hidden
+        updateVisibility()
+    }
+
+    /** A full-screen window with nothing on it still gets in the way of other apps, so take it away. */
+    private fun updateVisibility() {
+        visibility = if (hiddenForCapture || annotations.isEmpty()) INVISIBLE else VISIBLE
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (annotations.isEmpty()) return
+
+        // Marks use display coordinates. This window may start below a status bar or camera cutout.
+        getLocationOnScreen(screenOrigin)
+        canvas.translate(-screenOrigin[0].toFloat(), -screenOrigin[1].toFloat())
 
         val now = SystemClock.uptimeMillis()
         var needsAnimation = false

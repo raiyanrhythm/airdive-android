@@ -88,8 +88,10 @@ object SetOfMarkRenderer {
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         }
 
+        val placed = mutableListOf<RectF>()
         for (node in nodes) {
-            if (!node.isClickable && !node.isEditable && !node.isScrollable) continue
+            // Scrolling needs no target, and a list's badge would cover the one of its first row.
+            if (!node.isClickable && !node.isEditable) continue
             val left = node.left * sx
             val top = node.top * sy
             val right = node.right * sx
@@ -106,9 +108,14 @@ object SetOfMarkRenderer {
             val pillLeft = left.coerceIn(0f, (bitmap.width - textW - padX * 2).coerceAtLeast(0f))
             val pillTop = top.coerceIn(0f, (bitmap.height - textH - padY * 2).coerceAtLeast(0f))
             val pillRect = RectF(pillLeft, pillTop, pillLeft + textW + padX * 2, pillTop + textH + padY * 2)
+            // A hidden number makes the AI tap the wrong thing, so slide past badges already there.
+            while (placed.any { RectF.intersects(it, pillRect) } && pillRect.right + pillRect.width() < bitmap.width) {
+                pillRect.offset(pillRect.width() + 2f, 0f)
+            }
+            placed.add(pillRect)
 
             canvas.drawRoundRect(pillRect, 4f, 4f, pillBgPaint)
-            canvas.drawText(label, pillLeft + padX, pillTop + textH, pillTextPaint)
+            canvas.drawText(label, pillRect.left + padX, pillRect.top + textH, pillTextPaint)
         }
     }
 }
