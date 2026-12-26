@@ -10,7 +10,8 @@ interface VoiceEngine {
      * [micSound] is whether the phone may beep when the mic opens and closes.
      */
     fun configure(languages: List<String>, transcriber: Transcriber?, micSound: Boolean)
-    fun startListening()
+    /** [silently] skips the opening beep, for reopening the mic again and again while waiting for the user. */
+    fun startListening(silently: Boolean = false)
 
     /** Stops recording but still delivers what was said so far. */
     fun finishListening()

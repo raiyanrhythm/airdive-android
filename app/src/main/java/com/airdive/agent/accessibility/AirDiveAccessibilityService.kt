@@ -12,6 +12,7 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Bundle
 import android.view.Display
+import android.media.AudioManager
 import android.os.SystemClock
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -89,6 +90,9 @@ class AirDiveAccessibilityService : AccessibilityService(), ScreenDevice {
         val bounds = wm.maximumWindowMetrics.bounds
         return bounds.width() to bounds.height()
     }
+
+    override fun isPlayingAudio(): Boolean =
+        (getSystemService(Context.AUDIO_SERVICE) as AudioManager).isMusicActive
 
     override fun isLocked(): Boolean =
         (getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked

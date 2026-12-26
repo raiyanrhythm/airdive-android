@@ -9,6 +9,9 @@ import com.airdive.agent.model.UiNodeSnapshot
 interface ScreenDevice {
     fun isLocked(): Boolean
 
+    /** True while music, a video or a game is audible, which the mic would mistake for the user. */
+    fun isPlayingAudio(): Boolean
+
     /**
      * Reads the screen. When a screenshot is impossible (e.g. a banking app that blocks them),
      * [allowTextOnly] lets the result carry the element list with an empty image.

@@ -30,7 +30,8 @@ class SettingsRepository(private val context: Context) {
         val AGENT_MODE = stringPreferencesKey("agent_mode")
         val SPEED_PRESET = stringPreferencesKey("speed_preset")
         val SPEAK_REPLIES = booleanPreferencesKey("speak_replies")
-        val CONTINUOUS_LISTEN = booleanPreferencesKey("continuous_listen")
+        // Not "continuous_listen": that key holds the old default, off, for everyone who saved any setting.
+        val CONTINUOUS_LISTEN = booleanPreferencesKey("hands_free")
         val CONFIRM_SENSITIVE = booleanPreferencesKey("confirm_sensitive")
         val USE_SET_OF_MARK = booleanPreferencesKey("use_set_of_mark")
         val CUSTOM_INSTRUCTIONS = stringPreferencesKey("custom_instructions")

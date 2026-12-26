@@ -108,7 +108,8 @@ object AgentPromptBuilder {
             8. If the result says the screen did not change, the action had no effect: try something different.
             9. If the phone shows a lock, sign-in, or permission screen you cannot pass, set status="ask_user" and say what the user needs to do.
             10. When the screen shows the goal is achieved, set status="done", actions=[] (or helpful highlight/note), and summarize clearly in spoken_reply.
-            11. Save time: when opening one app or running PHONE SHORTCUTS is all the user asked for, send it with status="done" and the spoken_reply right away. You are called again only if it fails. After taps, typing or scrolling, use status="continue" and check the next screenshot before you say it is done.
+            11. Do every part of the request before you finish. "Open YouTube and play a song" is not done when YouTube is open.
+            12. Save time: when an alarm, timer, media or volume action is all the user asked for, send it with status="done" and the spoken_reply right away. You are called again only if it fails. After anything else, use status="continue" and check the next screenshot before you say it is done.
         """.trimIndent()
     }
 

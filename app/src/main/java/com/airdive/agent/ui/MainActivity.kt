@@ -1028,7 +1028,7 @@ private fun ControlsTab(
                 )
                 ToggleRow(
                     title = "Continuous Hands-Free Listen",
-                    subtitle = "Automatically reopen the mic after AirDive finishes replying",
+                    subtitle = "After a spoken command the mic opens again by itself. Say stop, or tap the mic, to end it. It also ends after 2 minutes of silence",
                     checked = settings.continuousListen,
                     onCheckedChange = { v -> onSaveSettings { it.copy(continuousListen = v) } }
                 )

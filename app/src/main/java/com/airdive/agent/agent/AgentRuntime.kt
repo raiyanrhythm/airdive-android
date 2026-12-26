@@ -77,6 +77,12 @@ class AgentRuntime(
     /** The mic only reopens by itself for people who are talking, not for people who are typing. */
     private var lastInputWasVoice = false
 
+    /** Hands-free: from a spoken command until the user stops it, the mic comes back after every task. */
+    private var conversing = false
+    private var listenAgainJob: Job? = null
+    private var silentSinceMs = 0L
+    private var micErrorsInARow = 0
+
     private data class OpenQuestion(val goal: String, val question: String)
 
     private val isTaskRunning: Boolean get() = activeTaskJob?.isActive == true
@@ -104,10 +110,15 @@ class AgentRuntime(
         }
 
         override fun onNothingHeard() {
+            micErrorsInARow = 0
+            if (listenAgain(silently = true)) return
             if (!isTaskRunning) _uiState.update { it.copy(statusLine = "Didn't catch that. Tap the mic to try again") }
         }
 
         override fun onError(message: String) {
+            // Recognizers fail now and then when reopened quickly. Only a lasting problem ends the conversation.
+            if (++micErrorsInARow <= MAX_MIC_ERRORS && listenAgain(silently = true)) return
+            conversing = false
             appendMessage(MessageRole.SYSTEM, message)
             _uiState.update {
                 it.copy(
@@ -153,7 +164,14 @@ class AgentRuntime(
     }
 
     fun toggleVoiceListening() {
-        if (voice.isListening) voice.finishListening() else voice.startListening()
+        listenAgainJob?.cancel()
+        if (voice.isListening) {
+            // Ends the conversation, unless the user had just said something.
+            conversing = false
+            voice.finishListening()
+        } else {
+            voice.startListening()
+        }
     }
 
     fun toggleAgentMode() {
@@ -200,6 +218,8 @@ class AgentRuntime(
     }
 
     fun stopCurrentTask(announce: Boolean = true) {
+        conversing = false
+        listenAgainJob?.cancel()
         val wasRunning = isTaskRunning
         voice.cancelListening()
         voice.stopSpeaking()
@@ -231,6 +251,9 @@ class AgentRuntime(
         if (instruction.isEmpty()) return
 
         lastInputWasVoice = fromVoice
+        conversing = fromVoice && latestSettings.continuousListen
+        micErrorsInARow = 0
+        listenAgainJob?.cancel()
         appendMessage(MessageRole.USER, instruction)
 
         // With nothing running, "pause" is about the user's music rather than about AirDive.
@@ -372,8 +395,9 @@ class AgentRuntime(
 
             val batch = executeActions(turn.actions, snapshot)
             actedLastStep = batch.operatedPhone
-            // "Alarm set" is written before the alarm is. If it then failed, neither say it nor stop.
-            val doneTooSoon = turn.status == "done" && !batch.completed
+            // "Done" was written before the actions ran. Unless they were simple background ones that
+            // worked, look at the result first: there may be steps left, and nothing is confirmed yet.
+            val doneTooSoon = turn.status == "done" && (!batch.completed || batch.operatedPhone)
             val spokenReply = if (doneTooSoon) "" else turn.spokenReply
 
             sessionHistory.add(
@@ -428,7 +452,7 @@ class AgentRuntime(
         val thisTask = activeTaskJob
         speakIfEnabled(reply) {
             // Not if the user has stopped or started something else while the reply was read out.
-            if (latestSettings.continuousListen && activeTaskJob === thisTask) voice.startListening()
+            if (activeTaskJob === thisTask) listenAgain()
         }
     }
 
@@ -437,11 +461,44 @@ class AgentRuntime(
         openQuestion = OpenQuestion(goal, question)
         if (!alreadyLogged) appendMessage(MessageRole.AGENT, question)
         _uiState.update { it.copy(phase = AgentPhase.IDLE, statusLine = question, currentStep = 0) }
-        val listenForAnswer = lastInputWasVoice || latestSettings.continuousListen
+        val listenForAnswer = lastInputWasVoice
         val thisTask = activeTaskJob
         speakIfEnabled(question) {
-            if (listenForAnswer && activeTaskJob === thisTask) voice.startListening()
+            if (activeTaskJob === thisTask && !listenAgain() && listenForAnswer) voice.startListening()
         }
+    }
+
+    /**
+     * Opens the mic for the next command of a hands-free conversation. [silently] is for trying again
+     * after silence. Returns false when there is no conversation to carry on.
+     */
+    private fun listenAgain(silently: Boolean = false): Boolean {
+        if (!conversing || !latestSettings.continuousListen) return false
+        if (!silently) silentSinceMs = SystemClock.elapsedRealtime()
+        listenAgainJob?.cancel()
+        listenAgainJob = scope.launch {
+            delay(MIC_REOPEN_MS)
+            val waitingSince = SystemClock.elapsedRealtime()
+            while (device()?.isPlayingAudio() == true) {
+                if (SystemClock.elapsedRealtime() - waitingSince >= MAX_AUDIO_WAIT_MS) return@launch endConversation()
+                if (!isTaskRunning) _uiState.update { it.copy(statusLine = "Mic waits until the sound stops. Tap it to talk now") }
+                delay(1000L)
+                silentSinceMs = SystemClock.elapsedRealtime()
+            }
+            when {
+                // The mic comes back when the task ends. Until then, only a yes or no is awaited.
+                isTaskRunning && confirmationDeferred == null -> Unit
+                device()?.isLocked() != false -> endConversation()
+                SystemClock.elapsedRealtime() - silentSinceMs >= MAX_SILENCE_MS -> endConversation()
+                !voice.isListening -> voice.startListening(silently)
+            }
+        }
+        return true
+    }
+
+    private fun endConversation() {
+        conversing = false
+        if (!isTaskRunning) _uiState.update { it.copy(statusLine = "Mic is off. Tap it to talk") }
     }
 
     /** Free tiers count requests per minute, so short tasks run at full speed and only long ones wait. */
@@ -727,9 +784,12 @@ class AgentRuntime(
                 pendingConfirmation = PendingConfirmation(action, summary, reason)
             )
         }
-        val listenForAnswer = lastInputWasVoice || latestSettings.continuousListen
+        val listenForAnswer = lastInputWasVoice
         speakIfEnabled("$summary. Yes or no?") {
-            if (listenForAnswer && confirmationDeferred === deferred) voice.startListening()
+            if (listenForAnswer && confirmationDeferred === deferred) {
+                silentSinceMs = SystemClock.elapsedRealtime()
+                voice.startListening()
+            }
         }
         // No answer counts as no: a forgotten question must never end in a payment.
         val approved = withTimeoutOrNull(CONFIRMATION_TIMEOUT_MS) { deferred.await() }
@@ -830,7 +890,10 @@ class AgentRuntime(
     /** Reports a problem out loud and keeps the goal, so "try again" picks the task back up. */
     private fun failTask(goal: String, message: String) {
         openQuestion = OpenQuestion(goal, message)
-        speakIfEnabled(message)
+        val thisTask = activeTaskJob
+        speakIfEnabled(message) {
+            if (activeTaskJob === thisTask) listenAgain()
+        }
         appendMessage(MessageRole.SYSTEM, message)
         _uiState.update {
             it.copy(
@@ -863,6 +926,10 @@ class AgentRuntime(
         const val BETWEEN_ACTIONS_MS = 240L
         const val MIN_SETTLE_MS = 350L
         const val MINUTE_MS = 60_000L
+        const val MIC_REOPEN_MS = 300L
+        const val MAX_MIC_ERRORS = 2
+        const val MAX_SILENCE_MS = 120_000L
+        const val MAX_AUDIO_WAIT_MS = 600_000L
         const val MAX_TRACKED_CALLS = 120
 
         val VISUAL_ACTIONS = setOf("highlight", "point", "note", "clear_annotations", "wait")

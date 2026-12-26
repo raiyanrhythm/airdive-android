@@ -17,6 +17,7 @@
   - Free-tier pacing, plus automatic retries for rate limits, busy servers, dropped connections and unreadable replies.
   - Each provider has its own key. Plain `http://` works for servers on your own network only.
 - **Everyday Shortcuts**: Alarms, timers, web searches, directions, dialing, music and volume run in one step, without tapping through an app.
+- **Hands-Free**: After a spoken command the mic opens again by itself for the next one, until you say *stop*, tap the mic, lock the phone, or say nothing for 2 minutes. It waits while music or a video is playing. Turn it off under **Safety → Continuous Hands-Free Listen**.
 - **Quiet Mic**: Turn off **Safety → Microphone Start Sound** to silence the beep when the mic opens.
 - **Your Languages, Mixed**: Pick every language you speak under **Safety → Voice Languages**. With two or more and a Gemini key, you can mix them in one sentence: AirDive records you and has Gemini write it down, which takes one extra AI request. *Stop*, *yes* and *no* also work in Hindi, Urdu, Bengali, Spanish and Arabic.
 - **Safety Guardrails & Privacy**:

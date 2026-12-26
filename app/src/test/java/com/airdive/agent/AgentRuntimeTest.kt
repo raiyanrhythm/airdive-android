@@ -98,9 +98,11 @@ class AgentRuntimeTest {
         runtime.submitUserInstruction("pay the bill", fromVoice = true)
         waitUntil("confirmation") { runtime.uiState.value.pendingConfirmation != null && voice.isListening }
         assertTrue(phone.log.isEmpty())
+        voice.hearNothing()
+        waitUntil("mic to come back for the answer") { voice.isListening }
 
         voice.hear("Yes, please")
-        waitForIdle()
+        waitUntil("reply") { "All done" in voice.spoken }
         assertEquals(listOf("tap 100,140"), phone.log)
     }
 
@@ -172,6 +174,84 @@ class AgentRuntimeTest {
         listOf("text Rahim that I am late", "Which Rahim?", "Rahim from work").forEach {
             assertTrue(it, prompts.last().contains(it))
         }
+    }
+
+    private fun sayAndFinish(text: String) {
+        runtime.submitUserInstruction(text, fromVoice = true)
+        waitUntil("mic to come back") { voice.isListening }
+    }
+
+    private fun letPass(ms: Long) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
+
+    @Test
+    fun theMicComesBackAfterEveryCommandAndSilence() {
+        sayAndFinish("open youtube")
+        voice.hear("search for songs")
+        waitUntil("mic after the second command") { voice.isListening }
+        assertEquals(2, prompts.size)
+        voice.hearNothing()
+        waitUntil("mic after silence") { voice.isListening }
+        voice.fail()
+        waitUntil("mic after a hiccup") { voice.isListening }
+
+        voice.hear("stop")
+        letPass(5000)
+        assertFalse(voice.isListening)
+    }
+
+    @Test
+    fun aTapOrLongSilenceEndsTheConversation() {
+        sayAndFinish("open youtube")
+        runtime.toggleVoiceListening()
+        voice.hearNothing()
+        letPass(5000)
+        assertFalse(voice.isListening)
+
+        sayAndFinish("open maps")
+        letPass(121_000)
+        voice.hearNothing()
+        letPass(5000)
+        assertFalse(voice.isListening)
+        assertTrue(runtime.uiState.value.statusLine.contains("Mic is off"))
+    }
+
+    @Test
+    fun aMicThatKeepsFailingIsReportedOnce() {
+        sayAndFinish("open youtube")
+        repeat(2) {
+            voice.fail()
+            waitUntil("retry") { voice.isListening }
+        }
+        voice.fail()
+        letPass(5000)
+        assertFalse(voice.isListening)
+        assertEquals("busy", runtime.uiState.value.lastError)
+    }
+
+    @Test
+    fun theMicWaitsWhileMusicPlaysAndStaysOffOnALockedPhone() {
+        phone.playing = true
+        runtime.submitUserInstruction("play a song", fromVoice = true)
+        waitUntil("reply") { "All done" in voice.spoken }
+        letPass(200_000)
+        assertFalse(voice.isListening)
+        phone.playing = false
+        waitUntil("mic after the song") { voice.isListening }
+
+        phone.locked = true
+        voice.hearNothing()
+        letPass(5000)
+        assertFalse(voice.isListening)
+    }
+
+    @Test
+    fun openingAnAppIsNotTheEndOfTheTask() {
+        replies.add("""{"status":"done","spoken_reply":"Opened","actions":[{"type":"open_app","app_name":"YouTube"}]}""")
+        replies.add(tap(1))
+        runtime.submitUserInstruction("open youtube and play a song")
+        waitUntil("the tap after opening") { "All done" in voice.spoken }
+        assertEquals(listOf("open YouTube", "tap 100,140"), phone.log)
+        assertFalse("Opened" in voice.spoken)
     }
 
     @Test
@@ -275,7 +355,17 @@ private class FakeVoice : VoiceEngine {
     }
 
     override fun configure(languages: List<String>, transcriber: Transcriber?, micSound: Boolean) = Unit
-    override fun startListening() = set(true)
+    override fun startListening(silently: Boolean) = set(true)
+
+    fun hearNothing() {
+        set(false)
+        listener.onNothingHeard()
+    }
+
+    fun fail() {
+        set(false)
+        listener.onError("busy")
+    }
     override fun finishListening() = set(false)
     override fun cancelListening() = set(false)
     override fun stopSpeaking() = Unit
@@ -298,6 +388,8 @@ private class FakePhone : ScreenDevice {
     }
 
     override fun isLocked() = locked
+    var playing = false
+    override fun isPlayingAudio() = playing
 
     override suspend fun captureScreen(
         settings: AgentSettings, allowTextOnly: Boolean, setOverlayVisible: ((Boolean) -> Unit)?

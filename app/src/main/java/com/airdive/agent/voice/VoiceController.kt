@@ -85,7 +85,7 @@ class VoiceController(
         }
     }
 
-    override fun startListening() {
+    override fun startListening(silently: Boolean) {
         mainHandler.post {
             stopSpeakingInternal()
             if (isListening) return@post
@@ -125,7 +125,7 @@ class VoiceController(
             finishing = false
             listener.onListeningChanged(true)
             mainHandler.removeCallbacks(restoreSound)
-            if (!micSound) micSoundMuter.mute()
+            if (!micSound || silently) micSoundMuter.mute()
             runCatching { ensureRecognizer().startListening(intent) }.onFailure {
                 dropRecognizer()
                 endListening()

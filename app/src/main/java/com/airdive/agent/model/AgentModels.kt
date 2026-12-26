@@ -116,7 +116,8 @@ data class AgentSettings(
     val mode: AgentMode = AgentMode.FULL_CONTROL,
     val speedPreset: SpeedPreset = SpeedPreset.BALANCED,
     val speakReplies: Boolean = true,
-    val continuousListen: Boolean = false,
+    /** After a spoken command, reopen the mic by itself for the next one. */
+    val continuousListen: Boolean = true,
     val confirmSensitiveActions: Boolean = true,
     val useSetOfMark: Boolean = true,
     val customInstructions: String = "",
